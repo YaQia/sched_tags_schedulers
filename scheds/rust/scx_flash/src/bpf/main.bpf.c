@@ -5,9 +5,9 @@
 #include <scx/common.bpf.h>
 #include "intf.h"
 
-#define MAX_VTIME	(~0ULL)
+#define MAX_VTIME (~0ULL)
 
-#define DSQ_FLAG_NODE	(1LLU << 32)
+#define DSQ_FLAG_NODE (1LLU << 32)
 
 extern unsigned CONFIG_HZ __kconfig;
 
@@ -26,20 +26,21 @@ static inline u64 tick_interval_ns(void)
  *
  * Values between the two thresholds retain the current smoothed performance level.
  */
-#define CPUFREQ_LOW_THRESH	(SCX_CPUPERF_ONE / 4)
-#define CPUFREQ_HIGH_THRESH	(SCX_CPUPERF_ONE - SCX_CPUPERF_ONE / 4)
+#define CPUFREQ_LOW_THRESH (SCX_CPUPERF_ONE / 4)
+#define CPUFREQ_HIGH_THRESH (SCX_CPUPERF_ONE - SCX_CPUPERF_ONE / 4)
 
 const volatile u64 __COMPAT_SCX_PICK_IDLE_IN_NODE;
 
-char _license[] SEC("license") = "GPL";
+char		   _license[] SEC("license") = "GPL";
 
 /* Allow to use bpf_printk() only when @debug is set */
-#define dbg_msg(_fmt, ...) do {				\
-	if (debug)					\
-		bpf_printk(_fmt, ##__VA_ARGS__);	\
-} while(0)
+#define dbg_msg(_fmt, ...)                               \
+	do {                                             \
+		if (debug)                               \
+			bpf_printk(_fmt, ##__VA_ARGS__); \
+	} while (0)
 
- /* Report additional debugging information */
+/* Report additional debugging information */
 const volatile bool debug;
 
 /* Enable round-robin mode */
@@ -183,10 +184,10 @@ static u64 nr_cpu_ids;
  *
  * Throttle the CPUs by injecting @throttle_ns idle time every @slice_max.
  */
-const volatile u64 throttle_ns;
+const volatile u64   throttle_ns;
 static volatile bool cpus_throttled;
 
-static inline bool is_throttled(void)
+static inline bool   is_throttled(void)
 {
 	return READ_ONCE(cpus_throttled);
 }
@@ -268,14 +269,14 @@ struct {
  * Per-node context.
  */
 struct node_ctx {
-	u64 tot_perf_lvl;
-	u64 nr_cpus;
-	u64 perf_lvl;
+	u64  tot_perf_lvl;
+	u64  nr_cpus;
+	u64  perf_lvl;
 	bool need_rebalance;
 };
 
 /* CONFIG_NODES_SHIFT should be always <= 10 */
-#define MAX_NUMA_NODES	1024
+#define MAX_NUMA_NODES 1024
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -314,10 +315,10 @@ static bool node_rebalance(int node)
  * Per-CPU context.
  */
 struct cpu_ctx {
-	u64 tot_runtime;
-	u64 prev_runtime;
-	u64 last_running;
-	u64 perf_lvl;
+	u64			   tot_runtime;
+	u64			   prev_runtime;
+	u64			   last_running;
+	u64			   perf_lvl;
 	struct bpf_cpumask __kptr *smt_cpumask;
 	struct bpf_cpumask __kptr *l2_cpumask;
 	struct bpf_cpumask __kptr *l3_cpumask;
@@ -389,9 +390,23 @@ struct {
  */
 struct task_ctx *try_lookup_task_ctx(const struct task_struct *p)
 {
-	return bpf_task_storage_get(&task_ctx_stor,
-					(struct task_struct *)p, 0, 0);
+	return bpf_task_storage_get(&task_ctx_stor, (struct task_struct *)p, 0,
+				    0);
 }
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, u64);
+	__type(value, u32);
+	__uint(max_entries, 256);
+} magic_leader_cpu SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, u64);
+	__type(value, u32);
+	__uint(max_entries, 256);
+} magic_refcount SEC(".maps");
 
 /*
  * Return true if the target task @p is a kernel thread.
@@ -444,11 +459,12 @@ static const struct cpumask *get_idle_cpumask_node(int node)
  *
  * If NUMA support is disabled, @node is ignored.
  */
-static s32 pick_idle_cpu_node(const struct cpumask *cpus_allowed, int node, u64 flags)
+static s32 pick_idle_cpu_node(const struct cpumask *cpus_allowed, int node,
+			      u64 flags)
 {
-	return numa_disabled ?
-		scx_bpf_pick_idle_cpu(cpus_allowed, flags) :
-	       __COMPAT_scx_bpf_pick_idle_cpu_node(cpus_allowed, node, flags);
+	return numa_disabled ? scx_bpf_pick_idle_cpu(cpus_allowed, flags) :
+			       __COMPAT_scx_bpf_pick_idle_cpu_node(cpus_allowed,
+								   node, flags);
 }
 
 /*
@@ -458,11 +474,11 @@ static s32 pick_idle_cpu_node(const struct cpumask *cpus_allowed, int node, u64 
 static bool is_fully_idle(s32 cpu)
 {
 	const struct cpumask *idle_smtmask;
-	int node = __COMPAT_scx_bpf_cpu_node(cpu);
-	bool is_idle;
+	int		      node = __COMPAT_scx_bpf_cpu_node(cpu);
+	bool		      is_idle;
 
 	idle_smtmask = get_idle_smtmask_node(node);
-	is_idle = bpf_cpumask_test_cpu(cpu, idle_smtmask);
+	is_idle	     = bpf_cpumask_test_cpu(cpu, idle_smtmask);
 	scx_bpf_put_cpumask(idle_smtmask);
 
 	return is_idle;
@@ -528,7 +544,8 @@ static inline u64 task_slice(const struct task_struct *p, s32 cpu)
 	 * priorities certain tasks may get a really long time slice and
 	 * this can hurt interactivity.
 	 */
-	u64 smax = native_priority ? scale_by_task_weight(p, slice_max) : slice_max;
+	u64 smax = native_priority ? scale_by_task_weight(p, slice_max) :
+				     slice_max;
 
 	if (!nr_wait)
 		return tickless_sched ? SCX_SLICE_INF : smax;
@@ -572,7 +589,8 @@ static inline u64 task_base_weight(void)
 /*
  * Scale a value proportional to the task's normalized weight.
  */
-static inline u64 scale_by_task_normalized_weight(const struct task_struct *p, u64 value)
+static inline u64 scale_by_task_normalized_weight(const struct task_struct *p,
+						  u64 value)
 {
 	return value * task_weight(p) / task_base_weight();
 }
@@ -580,7 +598,8 @@ static inline u64 scale_by_task_normalized_weight(const struct task_struct *p, u
 /*
  * Scale a value inversely proportional to the task's normalized weight.
  */
-static inline u64 scale_by_task_normalized_weight_inverse(const struct task_struct *p, u64 value)
+static inline u64
+scale_by_task_normalized_weight_inverse(const struct task_struct *p, u64 value)
 {
 	return value * task_base_weight() / task_weight(p);
 }
@@ -645,16 +664,17 @@ static void update_task_deadline(struct task_struct *p, struct task_ctx *tctx)
 	/*
 	 * Add the execution vruntime to the deadline.
 	 */
-	p->scx.dsq_vtime += scale_by_task_normalized_weight_inverse(p, tctx->exec_runtime);
+	p->scx.dsq_vtime +=
+		scale_by_task_normalized_weight_inverse(p, tctx->exec_runtime);
 }
 
 static void task_update_domain(struct task_struct *p, struct task_ctx *tctx,
 			       s32 cpu, const struct cpumask *cpumask)
 {
-	struct bpf_cpumask *primary, *l2_domain, *l3_domain;
-	struct bpf_cpumask *mask, *l2_mask, *l3_mask;
+	struct bpf_cpumask   *primary, *l2_domain, *l3_domain;
+	struct bpf_cpumask   *mask, *l2_mask, *l3_mask;
 	const struct cpumask *p_mask;
-	struct cpu_ctx *cctx;
+	struct cpu_ctx	     *cctx;
 
 	/*
 	 * Refresh task's recently used CPU every time the task's domain
@@ -662,7 +682,7 @@ static void task_update_domain(struct task_struct *p, struct task_ctx *tctx,
 	 */
 	tctx->recent_used_cpu = cpu;
 
-	cctx = try_lookup_cpu_ctx(cpu);
+	cctx		      = try_lookup_cpu_ctx(cpu);
 	if (!cctx)
 		return;
 
@@ -673,7 +693,7 @@ static void task_update_domain(struct task_struct *p, struct task_ctx *tctx,
 	l2_domain = cctx->l2_cpumask;
 	l3_domain = cctx->l3_cpumask;
 
-	mask = tctx->cpumask;
+	mask	  = tctx->cpumask;
 	if (!mask) {
 		scx_bpf_error("cpumask not initialized");
 		return;
@@ -727,9 +747,9 @@ static void task_update_domain(struct task_struct *p, struct task_ctx *tctx,
 static bool is_llc_busy(s32 cpu)
 {
 	const struct cpumask *primary, *l3_mask, *idle_cpumask;
-	struct cpu_ctx *cctx;
-	int node;
-	bool ret;
+	struct cpu_ctx	     *cctx;
+	int		      node;
+	bool		      ret;
 
 	primary = cast_mask(primary_cpumask);
 	if (!primary)
@@ -743,10 +763,10 @@ static bool is_llc_busy(s32 cpu)
 	if (!l3_mask)
 		l3_mask = primary;
 
-	node = __COMPAT_scx_bpf_cpu_node(cpu);
+	node	     = __COMPAT_scx_bpf_cpu_node(cpu);
 	idle_cpumask = get_idle_cpumask_node(node);
 
-	ret = !bpf_cpumask_intersects(l3_mask, idle_cpumask);
+	ret	     = !bpf_cpumask_intersects(l3_mask, idle_cpumask);
 
 	scx_bpf_put_cpumask(idle_cpumask);
 
@@ -757,8 +777,8 @@ static bool is_llc_busy(s32 cpu)
  * Return true if the waker commits to release the CPU after waking up @p,
  * false otherwise.
  */
-static bool is_wake_sync(const struct task_struct *current,
-			 s32 prev_cpu, s32 this_cpu, u64 wake_flags)
+static bool is_wake_sync(const struct task_struct *current, s32 prev_cpu,
+			 s32 this_cpu, u64 wake_flags)
 {
 	if (no_wake_sync)
 		return false;
@@ -773,7 +793,7 @@ static bool is_wake_sync(const struct task_struct *current,
 static bool cpus_share_llc(s32 this_cpu, s32 that_cpu)
 {
 	const struct cpumask *llc_mask;
-	struct cpu_ctx *cctx;
+	struct cpu_ctx	     *cctx;
 
 	if (this_cpu == that_cpu)
 		return true;
@@ -803,10 +823,11 @@ static bool cpus_share_llc(s32 this_cpu, s32 that_cpu)
  * selection policy (if scx_bpf_select_cpu_and() is available) or fallback
  * to the custom idle selection policy.
  */
-static s32 pick_idle_cpu_builtin(struct task_struct *p, s32 prev_cpu, u64 wake_flags, bool *is_idle)
+static s32 pick_idle_cpu_builtin(struct task_struct *p, s32 prev_cpu,
+				 u64 wake_flags, bool *is_idle)
 {
 	const struct cpumask *primary;
-	s32 cpu;
+	s32		      cpu;
 
 	if (!builtin_idle || !__COMPAT_HAS_scx_bpf_select_cpu_and)
 		return -ENOENT;
@@ -819,14 +840,85 @@ static s32 pick_idle_cpu_builtin(struct task_struct *p, s32 prev_cpu, u64 wake_f
 		wake_flags &= ~SCX_WAKE_SYNC;
 
 	cpu = primary_all ? -ENOENT :
-			scx_bpf_select_cpu_and(p, prev_cpu, wake_flags, primary, 0);
+			    scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
+						   primary, 0);
 	if (cpu < 0) {
-		cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags, p->cpus_ptr, 0);
+		cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
+					     p->cpus_ptr, 0);
 		if (cpu < 0)
 			return prev_cpu;
 	}
 	*is_idle = true;
 
+	return cpu;
+}
+
+static bool is_cpu_busy(s32 cpu);
+/*
+ * Pick a SMT core of an atomic dense CPU core.
+ * Return -EINVAL/-ENOMEM for failure, [0, nr_cpu_ids) for success.
+ */
+static s32 pick_atomic_dense_smt(const struct task_struct *p,
+				 const u32 prev_cpu, bool *is_idle,
+				 const bool need_idle)
+{
+	struct sched_hint *hint = p->sched_hint_kaddr;
+	if (!smt_enabled || !hint || !hint->atomic_dense)
+		return -EINVAL;
+
+	dbg_msg("%s[%d] is atomic_dense", p->comm, p->pid);
+	u64 magic = hint->atomic_magic;
+	if (unlikely(!magic))
+		return -EINVAL;
+	dbg_msg("%s[%d] atomic_magic = 0x%llx", p->comm, p->pid, magic);
+
+	s32  cpu    = -EINVAL;
+	u32 *leader = bpf_map_lookup_elem(&magic_leader_cpu, &magic);
+	if (leader) {
+		s32 leader_cpu = *leader;
+		if (need_idle && scx_bpf_test_and_clear_cpu_idle(leader_cpu)) {
+			cpu	 = leader_cpu;
+			*is_idle = true;
+			return cpu;
+		} else if (!need_idle /*  && !is_cpu_busy(leader_cpu) */) {
+			cpu	 = leader_cpu;
+			*is_idle = scx_bpf_test_and_clear_cpu_idle(leader_cpu);
+			return cpu;
+		}
+		struct cpu_ctx *cctx = try_lookup_cpu_ctx(leader_cpu);
+		if (!cctx)
+			goto fallback_cpumask;
+
+		const struct cpumask *smt_mask = cast_mask(cctx->smt_cpumask);
+		if (!smt_mask)
+			goto fallback_cpumask;
+		s32 smt_cpu = bpf_cpumask_any_distribute(smt_mask);
+		if (smt_cpu >= nr_cpu_ids)
+			goto fallback_cpumask;
+		if (scx_bpf_test_and_clear_cpu_idle(smt_cpu)) {
+			cpu	 = smt_cpu;
+			*is_idle = true;
+		} else if (!need_idle /*  && !is_cpu_busy(smt_cpu) */) {
+			// TODO: add a filter to prevent the CPU goes too busy
+			cpu	 = smt_cpu;
+			*is_idle = false;
+		} else if (!need_idle) {
+			cpu = bpf_get_prandom_u32() % 2 ? smt_cpu : leader_cpu;
+			*is_idle = false;
+		}
+		if (cpu >= 0)
+			return cpu;
+	}
+fallback_cpumask:
+	if (cpu < 0) {
+		u32 new_leader = prev_cpu;
+		bpf_map_update_elem(&magic_leader_cpu, &magic, &new_leader,
+				    BPF_NOEXIST);
+	}
+	if (cpu >= 0)
+		dbg_msg("%s[%d] found CPU %d", p->comm, p->pid, cpu);
+
+	dbg_msg("%s[%d] pick_atomic_dense_smt returned", p->comm, p->pid, cpu);
 	return cpu;
 }
 
@@ -843,15 +935,22 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 			 s32 prev_cpu, u64 wake_flags, bool *is_idle)
 {
 	const struct task_struct *current = (void *)bpf_get_current_task_btf();
-	const struct cpumask *idle_smtmask, *idle_cpumask;
-	const struct cpumask *primary, *p_mask, *l2_mask, *l3_mask;
-	int node;
-	s32 this_cpu = bpf_get_smp_processor_id(), cpu;
+	const struct cpumask	 *idle_smtmask, *idle_cpumask;
+	const struct cpumask	 *primary, *p_mask, *l2_mask, *l3_mask;
+	int  node;
+	s32  this_cpu = bpf_get_smp_processor_id(), cpu;
 	bool is_prev_allowed;
 
 	primary = cast_mask(primary_cpumask);
 	if (!primary)
 		return -EINVAL;
+
+	if (debug && p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense)
+		dbg_msg("%s[%d] trying pick atomic_dense smt on try_direct_dispatch",
+			p->comm, p->pid);
+	cpu = pick_atomic_dense_smt(p, prev_cpu, is_idle, true);
+	if (cpu >= 0)
+		return cpu;
 
 	/*
 	 * Use the built-in idle CPU selection policy, if enabled.
@@ -879,13 +978,15 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	 *  - otherwise, allow it if the CPU is within the primary domain
 	 *    or if CPU stickiness is enabled.
 	 */
-	is_prev_allowed = (primary_all || sticky_cpu) ? true :
-				p_mask && bpf_cpumask_test_cpu(prev_cpu, p_mask);
+	is_prev_allowed =
+		(primary_all || sticky_cpu) ?
+			true :
+			p_mask && bpf_cpumask_test_cpu(prev_cpu, p_mask);
 
 	/*
 	 * Acquire the CPU masks to determine the idle CPUs in the system.
 	 */
-	node = __COMPAT_scx_bpf_cpu_node(prev_cpu);
+	node	     = __COMPAT_scx_bpf_cpu_node(prev_cpu);
 	idle_smtmask = get_idle_smtmask_node(node);
 	idle_cpumask = get_idle_cpumask_node(node);
 
@@ -910,9 +1011,10 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		 *  - if SMT is disabled, check if the CPU is idle.
 		 */
 		if (is_prev_allowed && share_llc &&
-		    (!smt_enabled || bpf_cpumask_test_cpu(prev_cpu, idle_smtmask)) &&
+		    (!smt_enabled ||
+		     bpf_cpumask_test_cpu(prev_cpu, idle_smtmask)) &&
 		    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
-			cpu = prev_cpu;
+			cpu	 = prev_cpu;
 			*is_idle = true;
 			goto out_put_cpumask;
 		}
@@ -928,12 +1030,12 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		 * that the two tasks are probably part of the same
 		 * pipeline).
 		 */
-		if ((share_llc || current->pid == tctx->waker_pid) &&
-		    p_mask && bpf_cpumask_test_cpu(this_cpu, p_mask) &&
+		if ((share_llc || current->pid == tctx->waker_pid) && p_mask &&
+		    bpf_cpumask_test_cpu(this_cpu, p_mask) &&
 		    !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | this_cpu) &&
 		    !scx_bpf_dsq_nr_queued(cpu_to_dsq(this_cpu)) &&
 		    !is_llc_busy(this_cpu)) {
-			cpu = this_cpu;
+			cpu	 = this_cpu;
 			*is_idle = true;
 			goto out_put_cpumask;
 		}
@@ -961,7 +1063,7 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		if (is_prev_allowed &&
 		    bpf_cpumask_test_cpu(prev_cpu, idle_smtmask) &&
 		    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
-			cpu = prev_cpu;
+			cpu	 = prev_cpu;
 			*is_idle = true;
 			goto out_put_cpumask;
 		}
@@ -971,7 +1073,10 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		 * shares the same L2 cache.
 		 */
 		if (l2_mask) {
-			cpu = pick_idle_cpu_node(l2_mask, node, SCX_PICK_IDLE_CORE | __COMPAT_SCX_PICK_IDLE_IN_NODE);
+			cpu = pick_idle_cpu_node(
+				l2_mask, node,
+				SCX_PICK_IDLE_CORE |
+					__COMPAT_SCX_PICK_IDLE_IN_NODE);
 			if (cpu >= 0) {
 				*is_idle = true;
 				goto out_put_cpumask;
@@ -983,7 +1088,10 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		 * shares the same L3 cache.
 		 */
 		if (l3_mask) {
-			cpu = pick_idle_cpu_node(l3_mask, node, SCX_PICK_IDLE_CORE | __COMPAT_SCX_PICK_IDLE_IN_NODE);
+			cpu = pick_idle_cpu_node(
+				l3_mask, node,
+				SCX_PICK_IDLE_CORE |
+					__COMPAT_SCX_PICK_IDLE_IN_NODE);
 			if (cpu >= 0) {
 				*is_idle = true;
 				goto out_put_cpumask;
@@ -1014,7 +1122,7 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		 */
 		if (p_mask != p->cpus_ptr) {
 			cpu = pick_idle_cpu_node(p->cpus_ptr, node,
-						SCX_PICK_IDLE_CORE);
+						 SCX_PICK_IDLE_CORE);
 			if (cpu >= 0) {
 				*is_idle = true;
 				goto out_put_cpumask;
@@ -1026,9 +1134,8 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	 * If a full-idle core can't be found (or if this is not an SMT system)
 	 * try to reuse the same CPU, even if it's not in a full-idle core.
 	 */
-	if (is_prev_allowed &&
-	    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
-		cpu = prev_cpu;
+	if (is_prev_allowed && scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
+		cpu	 = prev_cpu;
 		*is_idle = true;
 		goto out_put_cpumask;
 	}
@@ -1038,7 +1145,8 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	 * L2 cache.
 	 */
 	if (l2_mask && !node_rebalance(node)) {
-		cpu = pick_idle_cpu_node(l2_mask, node, __COMPAT_SCX_PICK_IDLE_IN_NODE);
+		cpu = pick_idle_cpu_node(l2_mask, node,
+					 __COMPAT_SCX_PICK_IDLE_IN_NODE);
 		if (cpu >= 0) {
 			*is_idle = true;
 			goto out_put_cpumask;
@@ -1050,7 +1158,8 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	 * L3 cache.
 	 */
 	if (l3_mask && !node_rebalance(node)) {
-		cpu = pick_idle_cpu_node(l3_mask, node, __COMPAT_SCX_PICK_IDLE_IN_NODE);
+		cpu = pick_idle_cpu_node(l3_mask, node,
+					 __COMPAT_SCX_PICK_IDLE_IN_NODE);
 		if (cpu >= 0) {
 			*is_idle = true;
 			goto out_put_cpumask;
@@ -1113,12 +1222,12 @@ static inline bool can_direct_dispatch(s32 cpu)
  * If a task is dispatched here, ops.enqueue() will be skipped: task will be
  * dispatched directly to the CPU returned by this callback.
  */
-s32 BPF_STRUCT_OPS(flash_select_cpu, struct task_struct *p,
-			s32 prev_cpu, u64 wake_flags)
+s32 BPF_STRUCT_OPS(flash_select_cpu, struct task_struct *p, s32 prev_cpu,
+		   u64 wake_flags)
 {
 	struct task_ctx *tctx;
-	bool is_idle = false;
-	s32 cpu;
+	bool		 is_idle = false;
+	s32		 cpu;
 
 	if (is_throttled())
 		return prev_cpu;
@@ -1141,13 +1250,14 @@ s32 BPF_STRUCT_OPS(flash_select_cpu, struct task_struct *p,
  *
  * Return true if a CPU has been kicked, false otherwise.
  */
-static bool kick_idle_cpu(const struct task_struct *p, const struct task_ctx *tctx,
-			  s32 prev_cpu, bool idle_smt)
+static bool kick_idle_cpu(const struct task_struct *p,
+			  const struct task_ctx *tctx, s32 prev_cpu,
+			  bool idle_smt)
 {
 	const struct cpumask *mask;
-	u64 flags = idle_smt ? SCX_PICK_IDLE_CORE : 0;
-	s32 cpu = scx_bpf_task_cpu(p);
-	int node = __COMPAT_scx_bpf_cpu_node(cpu);
+	u64		      flags = idle_smt ? SCX_PICK_IDLE_CORE : 0;
+	s32		      cpu   = scx_bpf_task_cpu(p);
+	int		      node  = __COMPAT_scx_bpf_cpu_node(cpu);
 
 	if (is_throttled())
 		return false;
@@ -1174,7 +1284,8 @@ static bool kick_idle_cpu(const struct task_struct *p, const struct task_ctx *tc
 	 */
 	mask = cast_mask(tctx->l2_cpumask);
 	if (mask) {
-		cpu = pick_idle_cpu_node(mask, node, flags | __COMPAT_SCX_PICK_IDLE_IN_NODE);
+		cpu = pick_idle_cpu_node(
+			mask, node, flags | __COMPAT_SCX_PICK_IDLE_IN_NODE);
 		if (cpu >= 0) {
 			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 			return true;
@@ -1182,7 +1293,8 @@ static bool kick_idle_cpu(const struct task_struct *p, const struct task_ctx *tc
 	}
 	mask = cast_mask(tctx->l3_cpumask);
 	if (mask) {
-		cpu = pick_idle_cpu_node(mask, node, flags | __COMPAT_SCX_PICK_IDLE_IN_NODE);
+		cpu = pick_idle_cpu_node(
+			mask, node, flags | __COMPAT_SCX_PICK_IDLE_IN_NODE);
 		if (cpu >= 0) {
 			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 			return true;
@@ -1251,7 +1363,7 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 				s32 prev_cpu, u64 enq_flags)
 {
 	bool is_idle = false, dispatched = false;
-	s32 cpu = prev_cpu;
+	s32  cpu = prev_cpu;
 
 	/*
 	 * Dispatch per-CPU kthreads directly on their assigned CPU if
@@ -1262,7 +1374,8 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 	 * ksoftirqd/N, rcuop/N, etc.).
 	 */
 	if (local_kthreads && is_kthread(p) && p->nr_cpus_allowed == 1) {
-		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | prev_cpu, slice_max, enq_flags);
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | prev_cpu, slice_max,
+				   enq_flags);
 		__sync_fetch_and_add(&nr_kthread_dispatches, 1);
 		dispatched = true;
 
@@ -1302,7 +1415,8 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 	 * If the CPU is not busy dispatch tasks in a round-robin fashion.
 	 */
 	if (direct_dispatch && !is_cpu_busy(cpu)) {
-		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, task_slice(p, cpu), enq_flags);
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
+				   task_slice(p, cpu), enq_flags);
 		__sync_fetch_and_add(&nr_direct_dispatches, 1);
 		dispatched = true;
 
@@ -1314,8 +1428,10 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 	 * perform a direct dispatch.
 	 */
 	if (is_pcpu_task(p)) {
-		if (can_direct_dispatch(cpu) && scx_bpf_test_and_clear_cpu_idle(cpu)) {
-			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p, cpu), enq_flags);
+		if (can_direct_dispatch(cpu) &&
+		    scx_bpf_test_and_clear_cpu_idle(cpu)) {
+			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p, cpu),
+					   enq_flags);
 			__sync_fetch_and_add(&nr_direct_dispatches, 1);
 			dispatched = true;
 
@@ -1329,6 +1445,22 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 		return false;
 	}
 
+	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense)
+		dbg_msg("%s[%d] trying pick atomic_dense smt on try_direct_dispatch",
+			p->comm, p->pid);
+	/*
+	 * If the task is atomic_dense, we should try to directly dispatch it.
+	 */
+	cpu = pick_atomic_dense_smt(p, prev_cpu, &is_idle, false);
+	if (cpu >= 0) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
+				   task_slice(p, cpu), enq_flags);
+		__sync_fetch_and_add(&nr_direct_dispatches, 1);
+		dispatched = true;
+
+		goto out_kick;
+	}
+
 	/*
 	 * Try to pick an idle CPU close to the one the task is using.
 	 */
@@ -1337,7 +1469,8 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 		return false;
 
 	if (can_direct_dispatch(cpu)) {
-		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, task_slice(p, cpu), 0);
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
+				   task_slice(p, cpu), 0);
 		__sync_fetch_and_add(&nr_direct_dispatches, 1);
 		dispatched = true;
 	}
@@ -1371,7 +1504,7 @@ static void rr_enqueue(struct task_struct *p, struct task_ctx *tctx,
 		       s32 prev_cpu, u64 enq_flags)
 {
 	bool is_idle;
-	s32 cpu;
+	s32  cpu;
 
 	/*
 	 * Attempt to migrate on another CPU on wakeup or if the task has
@@ -1386,13 +1519,15 @@ static void rr_enqueue(struct task_struct *p, struct task_ctx *tctx,
 			cpu = pick_idle_cpu(p, tctx, prev_cpu, 0, &is_idle);
 			if (is_idle) {
 				scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
-						   task_slice(p, cpu), enq_flags);
+						   task_slice(p, cpu),
+						   enq_flags);
 				scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 				return;
 			}
 		}
 	}
-	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p, prev_cpu), enq_flags);
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p, prev_cpu),
+			   enq_flags);
 }
 
 /*
@@ -1402,9 +1537,9 @@ static void rr_enqueue(struct task_struct *p, struct task_ctx *tctx,
 void BPF_STRUCT_OPS(flash_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	const struct cpumask *idle_cpumask;
-	struct task_ctx *tctx;
-	s32 prev_cpu = scx_bpf_task_cpu(p);
-	int node = __COMPAT_scx_bpf_cpu_node(prev_cpu);
+	struct task_ctx	     *tctx;
+	s32		      prev_cpu = scx_bpf_task_cpu(p);
+	int		      node     = __COMPAT_scx_bpf_cpu_node(prev_cpu);
 
 	/*
 	 * Dispatch regular tasks to the shared DSQ.
@@ -1435,6 +1570,24 @@ void BPF_STRUCT_OPS(flash_enqueue, struct task_struct *p, u64 enq_flags)
 	if (try_direct_dispatch(p, tctx, prev_cpu, enq_flags))
 		return;
 
+	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense)
+		dbg_msg("%s[%d] trying pick atomic_dense smt on enqueue",
+			p->comm, p->pid);
+	/*
+	 * Find a core for atomic_dense task which has a atomic_dense
+	 * sibling core.
+	 */
+	bool is_idle;
+	s32  cpu = pick_atomic_dense_smt(p, prev_cpu, &is_idle, false);
+	if (cpu >= 0) {
+		scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(cpu), task_slice(p, cpu),
+					 p->scx.dsq_vtime, enq_flags);
+		__sync_fetch_and_add(&nr_shared_dispatches, 1);
+		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+
+		return;
+	}
+
 	/*
 	 * Try to keep awakened tasks on the same CPU using the per-CPU DSQ
 	 * and use the per-node DSQ if the CPU is getting saturated, so
@@ -1442,14 +1595,15 @@ void BPF_STRUCT_OPS(flash_enqueue, struct task_struct *p, u64 enq_flags)
 	 */
 	if (!scx_bpf_task_running(p) && can_enqueue_to_cpu(p, prev_cpu)) {
 		scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(prev_cpu),
-					 task_slice(p, prev_cpu), p->scx.dsq_vtime, enq_flags);
+					 task_slice(p, prev_cpu),
+					 p->scx.dsq_vtime, enq_flags);
 		__sync_fetch_and_add(&nr_shared_dispatches, 1);
 		scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
 
 		return;
 	}
-	scx_bpf_dsq_insert_vtime(p, node_to_dsq(node),
-				 task_slice(p, prev_cpu), p->scx.dsq_vtime, enq_flags);
+	scx_bpf_dsq_insert_vtime(p, node_to_dsq(node), task_slice(p, prev_cpu),
+				 p->scx.dsq_vtime, enq_flags);
 	__sync_fetch_and_add(&nr_shared_dispatches, 1);
 
 	/*
@@ -1481,16 +1635,15 @@ void BPF_STRUCT_OPS(flash_enqueue, struct task_struct *p, u64 enq_flags)
  */
 static bool keep_running(const struct task_struct *p, s32 cpu)
 {
-	int node = __COMPAT_scx_bpf_cpu_node(cpu);
+	int		      node    = __COMPAT_scx_bpf_cpu_node(cpu);
 	const struct cpumask *primary = cast_mask(primary_cpumask), *smt;
 	const struct cpumask *idle_smtmask, *idle_cpumask;
-	struct cpu_ctx *cctx;
-	bool ret;
+	struct cpu_ctx	     *cctx;
+	bool		      ret;
 
 	/* Do not keep running if the task doesn't need to run */
 	if (!is_queued(p))
 		return false;
-
 
 	/*
 	 * Do not keep running if the CPU is not in the primary domain and
@@ -1535,7 +1688,8 @@ static bool keep_running(const struct task_struct *p, s32 cpu)
 	 * cores in the system are busy (they all have at least one busy
 	 * sibling), keep the task running on its current CPU.
 	 */
-	ret = bpf_cpumask_subset(smt, idle_cpumask) || bpf_cpumask_empty(idle_smtmask);
+	ret = bpf_cpumask_subset(smt, idle_cpumask) ||
+	      bpf_cpumask_empty(idle_smtmask);
 
 	scx_bpf_put_cpumask(idle_cpumask);
 	scx_bpf_put_cpumask(idle_smtmask);
@@ -1599,9 +1753,9 @@ static u64 calc_avg_clamp(u64 old_val, u64 new_val, u64 low, u64 high)
  */
 static void update_cpu_load(struct task_struct *p, struct task_ctx *tctx)
 {
-	u64 now = scx_bpf_now();
-	s32 cpu = scx_bpf_task_cpu(p);
-	u64 perf_lvl, delta_runtime, delta_t;
+	u64		now = scx_bpf_now();
+	s32		cpu = scx_bpf_task_cpu(p);
+	u64		perf_lvl, delta_runtime, delta_t;
 	struct cpu_ctx *cctx;
 
 	/*
@@ -1624,7 +1778,8 @@ static void update_cpu_load(struct task_struct *p, struct task_ctx *tctx)
 	 * Refresh target performance level.
 	 */
 	delta_runtime = cctx->tot_runtime - cctx->prev_runtime;
-	perf_lvl = MIN(delta_runtime * SCX_CPUPERF_ONE / delta_t, SCX_CPUPERF_ONE);
+	perf_lvl =
+		MIN(delta_runtime * SCX_CPUPERF_ONE / delta_t, SCX_CPUPERF_ONE);
 
 	/*
 	 * Use a moving average to evaluate the target performance level,
@@ -1658,6 +1813,7 @@ static void update_cpu_load(struct task_struct *p, struct task_ctx *tctx)
 
 void BPF_STRUCT_OPS(flash_running, struct task_struct *p)
 {
+	const s32	 cpu = scx_bpf_task_cpu(p);
 	struct task_ctx *tctx;
 
 	__sync_fetch_and_add(&nr_running, 1);
@@ -1665,6 +1821,23 @@ void BPF_STRUCT_OPS(flash_running, struct task_struct *p)
 	tctx = try_lookup_task_ctx(p);
 	if (!tctx)
 		return;
+
+	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense) {
+		u64 magic = p->sched_hint_kaddr->atomic_magic;
+		if (magic) {
+			u32 cpu_val = cpu;
+			bpf_map_update_elem(&magic_leader_cpu, &magic, &cpu_val,
+					    BPF_NOEXIST);
+			u32 *ref = bpf_map_lookup_elem(&magic_refcount, &magic);
+			if (ref) {
+				__sync_fetch_and_add(ref, 1);
+			} else {
+				u32 one = 1;
+				bpf_map_update_elem(&magic_refcount, &magic,
+						    &one, BPF_NOEXIST);
+			}
+		}
+	}
 	tctx->last_run_at = scx_bpf_now();
 
 	/*
@@ -1686,9 +1859,9 @@ void BPF_STRUCT_OPS(flash_running, struct task_struct *p)
  */
 void BPF_STRUCT_OPS(flash_stopping, struct task_struct *p, bool runnable)
 {
-	u64 now = scx_bpf_now(), slice;
-	s32 cpu = scx_bpf_task_cpu(p);
-	struct cpu_ctx *cctx;
+	u64		 now = scx_bpf_now(), slice;
+	s32		 cpu = scx_bpf_task_cpu(p);
+	struct cpu_ctx	*cctx;
 	struct task_ctx *tctx;
 
 	__sync_fetch_and_sub(&nr_running, 1);
@@ -1714,7 +1887,8 @@ void BPF_STRUCT_OPS(flash_stopping, struct task_struct *p, bool runnable)
 		/*
 		 * Update task's vruntime.
 		 */
-		p->scx.dsq_vtime += scale_by_task_normalized_weight_inverse(p, slice);
+		p->scx.dsq_vtime +=
+			scale_by_task_normalized_weight_inverse(p, slice);
 	}
 
 	/*
@@ -1728,7 +1902,7 @@ void BPF_STRUCT_OPS(flash_stopping, struct task_struct *p, bool runnable)
 void BPF_STRUCT_OPS(flash_runnable, struct task_struct *p, u64 enq_flags)
 {
 	const struct task_struct *current = (void *)bpf_get_current_task_btf();
-	struct task_ctx *tctx;
+	struct task_ctx		 *tctx;
 
 	if (rr_sched)
 		return;
@@ -1738,13 +1912,13 @@ void BPF_STRUCT_OPS(flash_runnable, struct task_struct *p, u64 enq_flags)
 		return;
 
 	tctx->exec_runtime = 0;
-	tctx->waker_pid = current->pid;
+	tctx->waker_pid	   = current->pid;
 }
 
 void BPF_STRUCT_OPS(flash_quiescent, struct task_struct *p, u64 deq_flags)
 {
-	u64 now = scx_bpf_now();
-	s64 delta_t;
+	u64		 now = scx_bpf_now();
+	s64		 delta_t;
 	struct task_ctx *tctx;
 
 	if (rr_sched || !max_avg_nvcsw)
@@ -1756,6 +1930,20 @@ void BPF_STRUCT_OPS(flash_quiescent, struct task_struct *p, u64 deq_flags)
 	if (!(deq_flags & SCX_DEQ_SLEEP))
 		return;
 
+	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense) {
+		u64 magic = p->sched_hint_kaddr->atomic_magic;
+		if (magic) {
+			u32 *ref = bpf_map_lookup_elem(&magic_refcount, &magic);
+			if (ref && __sync_sub_and_fetch(ref, 1) == 0) {
+				bpf_map_delete_elem(&magic_leader_cpu, &magic);
+				bpf_map_delete_elem(&magic_refcount, &magic);
+			}
+		}
+		extern void scx_bpf_clear_sched_hint(struct task_struct * p)
+			__ksym;
+		scx_bpf_clear_sched_hint(p);
+	}
+
 	tctx = try_lookup_task_ctx(p);
 	if (!tctx)
 		return;
@@ -1765,17 +1953,18 @@ void BPF_STRUCT_OPS(flash_quiescent, struct task_struct *p, u64 deq_flags)
 	 */
 	delta_t = time_delta(now, tctx->last_sleep_at);
 	if (delta_t > 0) {
-	    u64 nvcsw = slice_max / delta_t;
+		u64 nvcsw	    = slice_max / delta_t;
 
-	    tctx->avg_nvcsw = calc_avg_clamp(tctx->avg_nvcsw, nvcsw, 0, max_avg_nvcsw);
-	    tctx->last_sleep_at = now;
+		tctx->avg_nvcsw	    = calc_avg_clamp(tctx->avg_nvcsw, nvcsw, 0,
+						     max_avg_nvcsw);
+		tctx->last_sleep_at = now;
 	}
 }
 
 void BPF_STRUCT_OPS(flash_set_cpumask, struct task_struct *p,
 		    const struct cpumask *cpumask)
 {
-	s32 cpu = bpf_get_smp_processor_id();
+	s32		 cpu = bpf_get_smp_processor_id();
 	struct task_ctx *tctx;
 
 	tctx = try_lookup_task_ctx(p);
@@ -1797,7 +1986,7 @@ void BPF_STRUCT_OPS(flash_enable, struct task_struct *p)
 static int init_cpumask(struct bpf_cpumask **cpumask)
 {
 	struct bpf_cpumask *mask;
-	int err = 0;
+	int		    err = 0;
 
 	/*
 	 * Do nothing if the mask is already initialized.
@@ -1820,9 +2009,9 @@ static int init_cpumask(struct bpf_cpumask **cpumask)
 s32 BPF_STRUCT_OPS(flash_init_task, struct task_struct *p,
 		   struct scx_init_task_args *args)
 {
-	s32 cpu = bpf_get_smp_processor_id();
+	s32		 cpu = bpf_get_smp_processor_id();
 	struct task_ctx *tctx;
-	int err;
+	int		 err;
 
 	tctx = bpf_task_storage_get(&task_ctx_stor, p, 0,
 				    BPF_LOCAL_STORAGE_GET_F_CREATE);
@@ -1859,10 +2048,10 @@ s32 BPF_STRUCT_OPS(flash_init_task, struct task_struct *p,
 s32 get_nr_online_cpus(void)
 {
 	const struct cpumask *online_cpumask;
-	int cpus;
+	int		      cpus;
 
 	online_cpumask = scx_bpf_get_online_cpumask();
-	cpus = bpf_cpumask_weight(online_cpumask);
+	cpus	       = bpf_cpumask_weight(online_cpumask);
 	scx_bpf_put_cpumask(online_cpumask);
 
 	return cpus;
@@ -1871,11 +2060,11 @@ s32 get_nr_online_cpus(void)
 SEC("syscall")
 int enable_sibling_cpu(struct domain_arg *input)
 {
-	struct cpu_ctx *cctx;
+	struct cpu_ctx	   *cctx;
 	struct bpf_cpumask *mask, **pmask;
-	int err = 0;
+	int		    err = 0;
 
-	cctx = try_lookup_cpu_ctx(input->cpu_id);
+	cctx			= try_lookup_cpu_ctx(input->cpu_id);
 	if (!cctx)
 		return -ENOENT;
 
@@ -1910,7 +2099,7 @@ SEC("syscall")
 int enable_primary_cpu(struct cpu_arg *input)
 {
 	struct bpf_cpumask *mask;
-	int err = 0;
+	int		    err = 0;
 
 	/* Make sure the primary CPU mask is initialized */
 	err = init_cpumask(&primary_cpumask);
@@ -1942,13 +2131,14 @@ int enable_primary_cpu(struct cpu_arg *input)
 static void init_cpuperf_target(void)
 {
 	const struct cpumask *online_cpumask;
-	struct node_ctx *nctx;
-	u64 perf_lvl;
-	int node;
-	s32 cpu;
+	struct node_ctx	     *nctx;
+	u64		      perf_lvl;
+	int		      node;
+	s32		      cpu;
 
 	online_cpumask = scx_bpf_get_online_cpumask();
-	bpf_for (cpu, 0, nr_cpu_ids) {
+	bpf_for(cpu, 0, nr_cpu_ids)
+	{
 		if (!bpf_cpumask_test_cpu(cpu, online_cpumask))
 			continue;
 
@@ -1980,7 +2170,8 @@ static int tickless_timerfn(void *map, int *key, struct bpf_timer *timer)
 	 * Check if we need to preempt the running tasks.
 	 */
 	bpf_rcu_read_lock();
-	bpf_for(cpu, 0, nr_cpu_ids) {
+	bpf_for(cpu, 0, nr_cpu_ids)
+	{
 		struct task_struct *p = __COMPAT_scx_bpf_cpu_curr(cpu);
 
 		/*
@@ -2017,9 +2208,9 @@ static int tickless_timerfn(void *map, int *key, struct bpf_timer *timer)
 static int throttle_timerfn(void *map, int *key, struct bpf_timer *timer)
 {
 	bool throttled = is_throttled();
-	u64 flags, duration;
-	s32 cpu;
-	int err;
+	u64  flags, duration;
+	s32  cpu;
+	int  err;
 
 	/*
 	 * Stop the CPUs sending a preemption IPI (SCX_KICK_PREEMPT) if we
@@ -2029,10 +2220,10 @@ static int throttle_timerfn(void *map, int *key, struct bpf_timer *timer)
 	 * sleep.
 	 */
 	if (throttled) {
-		flags = SCX_KICK_IDLE;
+		flags	 = SCX_KICK_IDLE;
 		duration = slice_max;
 	} else {
-		flags = SCX_KICK_PREEMPT;
+		flags	 = SCX_KICK_PREEMPT;
 		duration = throttle_ns;
 	}
 
@@ -2041,8 +2232,7 @@ static int throttle_timerfn(void *map, int *key, struct bpf_timer *timer)
 	 */
 	set_throttled(!throttled);
 
-	bpf_for(cpu, 0, nr_cpu_ids)
-		scx_bpf_kick_cpu(cpu, flags);
+	bpf_for(cpu, 0, nr_cpu_ids) scx_bpf_kick_cpu(cpu, flags);
 
 	/*
 	 * Re-arm the duty-cycle timer setting the runtime or the idle time
@@ -2061,16 +2251,17 @@ static int throttle_timerfn(void *map, int *key, struct bpf_timer *timer)
 static int numa_timerfn(void *map, int *key, struct bpf_timer *timer)
 {
 	const struct cpumask *online_cpumask;
-	struct node_ctx *nctx;
-	int node, err;
-	bool has_idle_nodes = false;
-	s32 cpu;
+	struct node_ctx	     *nctx;
+	int		      node, err;
+	bool		      has_idle_nodes = false;
+	s32		      cpu;
 
 	/*
 	 * Update node statistics.
 	 */
 	online_cpumask = scx_bpf_get_online_cpumask();
-	bpf_for (cpu, 0, nr_cpu_ids) {
+	bpf_for(cpu, 0, nr_cpu_ids)
+	{
 		struct cpu_ctx *cctx;
 
 		if (!bpf_cpumask_test_cpu(cpu, online_cpumask))
@@ -2092,7 +2283,8 @@ static int numa_timerfn(void *map, int *key, struct bpf_timer *timer)
 	/*
 	 * Update node utilization.
 	 */
-	bpf_for(node, 0, __COMPAT_scx_bpf_nr_node_ids()) {
+	bpf_for(node, 0, __COMPAT_scx_bpf_nr_node_ids())
+	{
 		nctx = try_lookup_node_ctx(node);
 		if (!nctx || !nctx->nr_cpus)
 			continue;
@@ -2119,7 +2311,8 @@ static int numa_timerfn(void *map, int *key, struct bpf_timer *timer)
 	/*
 	 * Determine nodes that need a rebalance.
 	 */
-	bpf_for(node, 0, __COMPAT_scx_bpf_nr_node_ids()) {
+	bpf_for(node, 0, __COMPAT_scx_bpf_nr_node_ids())
+	{
 		nctx = try_lookup_node_ctx(node);
 		if (!nctx)
 			continue;
@@ -2129,10 +2322,11 @@ static int numa_timerfn(void *map, int *key, struct bpf_timer *timer)
 		 * is at least an idle node in the system, trigger a
 		 * rebalance.
 		 */
-		nctx->need_rebalance = has_idle_nodes && nctx->perf_lvl >= SCX_CPUPERF_ONE / 2;
+		nctx->need_rebalance = has_idle_nodes &&
+				       nctx->perf_lvl >= SCX_CPUPERF_ONE / 2;
 
-		dbg_msg("node %d util %llu rebalance %d",
-			   node, nctx->perf_lvl, nctx->need_rebalance);
+		dbg_msg("node %d util %llu rebalance %d", node, nctx->perf_lvl,
+			nctx->need_rebalance);
 	}
 
 	err = bpf_timer_start(timer, NSEC_PER_SEC, 0);
@@ -2145,19 +2339,20 @@ static int numa_timerfn(void *map, int *key, struct bpf_timer *timer)
 s32 BPF_STRUCT_OPS_SLEEPABLE(flash_init)
 {
 	struct bpf_timer *timer;
-	int err, node;
-	s32 cpu;
-	u32 key = 0;
+	int		  err, node;
+	s32		  cpu;
+	u32		  key = 0;
 
 	/* Initialize amount of online and possible CPUs */
 	nr_online_cpus = get_nr_online_cpus();
-	nr_cpu_ids = scx_bpf_nr_cpu_ids();
+	nr_cpu_ids     = scx_bpf_nr_cpu_ids();
 
 	/* Initialize CPUs and NUMA properties */
 	init_cpuperf_target();
 
 	/* Create per-CPU DSQs */
-	bpf_for(cpu, 0, nr_cpu_ids) {
+	bpf_for(cpu, 0, nr_cpu_ids)
+	{
 		err = scx_bpf_create_dsq(cpu, __COMPAT_scx_bpf_cpu_node(cpu));
 		if (err) {
 			scx_bpf_error("failed to create DSQ %d: %d", cpu, err);
@@ -2166,7 +2361,8 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(flash_init)
 	}
 
 	/* Create per-node DSQs */
-	bpf_for(node, 0, __COMPAT_scx_bpf_nr_node_ids()) {
+	bpf_for(node, 0, __COMPAT_scx_bpf_nr_node_ids())
+	{
 		err = scx_bpf_create_dsq(node_to_dsq(node), node);
 		if (err) {
 			scx_bpf_error("failed to create DSQ %d: %d", node, err);
@@ -2243,18 +2439,14 @@ void BPF_STRUCT_OPS(flash_exit, struct scx_exit_info *ei)
 	UEI_RECORD(uei, ei);
 }
 
-SCX_OPS_DEFINE(flash_ops,
-	       .select_cpu		= (void *)flash_select_cpu,
-	       .enqueue			= (void *)flash_enqueue,
-	       .dispatch		= (void *)flash_dispatch,
-	       .running			= (void *)flash_running,
-	       .stopping		= (void *)flash_stopping,
-	       .runnable		= (void *)flash_runnable,
-	       .quiescent		= (void *)flash_quiescent,
-	       .set_cpumask		= (void *)flash_set_cpumask,
-	       .enable			= (void *)flash_enable,
-	       .init_task		= (void *)flash_init_task,
-	       .init			= (void *)flash_init,
-	       .exit			= (void *)flash_exit,
-	       .timeout_ms		= 5000,
-	       .name			= "flash");
+SCX_OPS_DEFINE(flash_ops, .select_cpu = (void *)flash_select_cpu,
+	       .enqueue = (void *)flash_enqueue,
+	       .dispatch    = (void *)flash_dispatch,
+	       .running	    = (void *)flash_running,
+	       .stopping    = (void *)flash_stopping,
+	       .runnable    = (void *)flash_runnable,
+	       .quiescent   = (void *)flash_quiescent,
+	       .set_cpumask = (void *)flash_set_cpumask,
+	       .enable	    = (void *)flash_enable,
+	       .init_task = (void *)flash_init_task, .init = (void *)flash_init,
+	       .exit = (void *)flash_exit, .timeout_ms = 5000, .name = "flash");
