@@ -1855,23 +1855,6 @@ void BPF_STRUCT_OPS(labeled_running, struct task_struct *p)
 			tctx->unshared_extend_slice_cnt = 0;
 	}
 
-	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense) {
-		u64 magic = p->sched_hint_kaddr->atomic_magic;
-		if (magic) {
-			u32 cpu_val = cpu;
-			bpf_map_update_elem(&atomic_leader_cpu, &magic,
-					    &cpu_val, BPF_NOEXIST);
-			u32 *ref =
-				bpf_map_lookup_elem(&atomic_refcount, &magic);
-			if (ref) {
-				__sync_fetch_and_add(ref, 1);
-			} else {
-				u32 one = 1;
-				bpf_map_update_elem(&atomic_refcount, &magic,
-						    &one, BPF_NOEXIST);
-			}
-		}
-	}
 	tctx->last_run_at = scx_bpf_now();
 
 	/*
@@ -1984,6 +1967,23 @@ void BPF_STRUCT_OPS(labeled_runnable, struct task_struct *p, u64 enq_flags)
 		dbg_msg("%s[%d] runnable, magic = 0x%x", p->comm, p->pid,
 			magic);
 	}
+	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense) {
+		u64 magic = p->sched_hint_kaddr->atomic_magic;
+		if (magic) {
+			u32 cpu_val = cpu;
+			bpf_map_update_elem(&atomic_leader_cpu, &magic,
+					    &cpu_val, BPF_NOEXIST);
+			u32 *ref =
+				bpf_map_lookup_elem(&atomic_refcount, &magic);
+			if (ref) {
+				__sync_fetch_and_add(ref, 1);
+			} else {
+				u32 one = 1;
+				bpf_map_update_elem(&atomic_refcount, &magic,
+						    &one, BPF_NOEXIST);
+			}
+		}
+	}
 }
 
 void BPF_STRUCT_OPS(labeled_quiescent, struct task_struct *p, u64 deq_flags)
@@ -2015,11 +2015,8 @@ void BPF_STRUCT_OPS(labeled_quiescent, struct task_struct *p, u64 deq_flags)
 				bpf_map_delete_elem(&atomic_refcount, &magic);
 			}
 		}
-		extern void scx_bpf_clear_sched_hint(struct task_struct * p)
-			__ksym;
-		scx_bpf_clear_sched_hint(p);
-		dbg_msg("%s[%d] cleared sched_hint", p->comm, p->pid);
-	} else if (p->sched_hint_kaddr && p->sched_hint_kaddr->unshared) {
+	}
+	if (p->sched_hint_kaddr && p->sched_hint_kaddr->unshared) {
 		u64 magic = p->sched_hint_kaddr->unshared_magic;
 		if (magic) {
 			u32 *waiter_cnt =
