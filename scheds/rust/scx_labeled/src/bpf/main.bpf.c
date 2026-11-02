@@ -8,6 +8,8 @@
 #define MAX_VTIME (~0ULL)
 
 #define DSQ_FLAG_NODE (1LLU << 32)
+#define DSQ_FLAG_INT_DENSE (2LLU << 32)
+#define DSQ_FLAG_SIMD_DENSE (3LLU << 32)
 
 extern unsigned CONFIG_HZ __kconfig;
 
@@ -207,6 +209,12 @@ UEI_DEFINE(uei);
  * at which point tasks may overflow to other available CPUs.
  */
 private(FLASH) struct bpf_cpumask __kptr *primary_cpumask;
+
+/*
+ * Masks for static SMT partitioning of compute-dense tasks.
+ */
+private(FLASH) struct bpf_cpumask __kptr *int_dense_cpumask;
+private(FLASH) struct bpf_cpumask __kptr *simd_dense_cpumask;
 
 /*
  * CPUs in the system have SMT is enabled.
@@ -533,6 +541,22 @@ static inline u64 node_to_dsq(int node)
 }
 
 /*
+ * Return the DSQ for INT-dense tasks associated to @node.
+ */
+static inline u64 int_dense_to_dsq(int node)
+{
+	return DSQ_FLAG_INT_DENSE | node;
+}
+
+/*
+ * Return the DSQ for SIMD/FP-dense tasks associated to @node.
+ */
+static inline u64 simd_dense_to_dsq(int node)
+{
+	return DSQ_FLAG_SIMD_DENSE | node;
+}
+
+/*
  * Return the total amount of tasks that are currently waiting to be scheduled.
  */
 static inline u64 nr_tasks_waiting(s32 cpu)
@@ -832,6 +856,102 @@ static bool cpus_share_llc(s32 this_cpu, s32 that_cpu)
 	return bpf_cpumask_test_cpu(this_cpu, llc_mask);
 }
 
+static inline bool is_compute_dense(const struct task_struct *p)
+{
+	return p->sched_hint_kaddr && p->sched_hint_kaddr->compute_dense;
+}
+
+static inline u8 get_compute_dense_mask(const struct task_struct *p)
+{
+	if (!p->sched_hint_kaddr)
+		return 0;
+	return p->sched_hint_kaddr->compute_dense;
+}
+
+/*
+ * For a compute-dense task, pick a CPU from the statically partitioned SMT mask.
+ */
+static s32 pick_compute_dense_cpu(struct task_struct *p, s32 prev_cpu,
+				  bool *is_idle)
+{
+	if (!is_compute_dense(p))
+		return -EINVAL;
+
+	u8		      hint = get_compute_dense_mask(p);
+	s32		      cpu;
+	const struct cpumask *target_mask = NULL;
+
+	if ((hint & SCHED_COMPUTE_INT) && int_dense_cpumask) {
+		target_mask = cast_mask(int_dense_cpumask);
+	} else if ((hint & (SCHED_COMPUTE_FLOAT | SCHED_COMPUTE_SIMD)) &&
+		   simd_dense_cpumask) {
+		target_mask = cast_mask(simd_dense_cpumask);
+	}
+
+	if (!target_mask)
+		return -EINVAL;
+
+	/*
+	 * 1. If prev_cpu is still in the correct half and idle, use it.
+	 *    If not, tries prev_cpu's smt CPU.
+	 */
+	if (bpf_cpumask_test_cpu(prev_cpu, target_mask) &&
+	    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr)) {
+		if (scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
+			*is_idle = true;
+			return prev_cpu;
+		}
+	} else if (smt_enabled) {
+		struct cpu_ctx *cctx = try_lookup_cpu_ctx(prev_cpu);
+		if (!cctx)
+			goto target_mask_select;
+
+		const struct cpumask *smt_mask = cast_mask(cctx->smt_cpumask);
+		if (!smt_mask)
+			goto target_mask_select;
+
+		const s32 prev_cpu_smt = bpf_cpumask_any_distribute(smt_mask);
+		if (prev_cpu_smt >= nr_cpu_ids ||
+		    !bpf_cpumask_test_cpu(prev_cpu_smt, p->cpus_ptr) ||
+		    !bpf_cpumask_test_cpu(prev_cpu_smt, target_mask))
+			goto target_mask_select;
+
+		if (scx_bpf_test_and_clear_cpu_idle(prev_cpu_smt)) {
+			*is_idle = true;
+			return prev_cpu_smt;
+		} else if (scx_bpf_dsq_nr_queued(cpu_to_dsq(prev_cpu_smt)) +
+			   scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | prev_cpu_smt) <= 0) {
+			/* Cache friendly scheduling. */
+			*is_idle = false;
+			return prev_cpu_smt;
+		}
+	}
+
+target_mask_select:
+	/* 2. Try to find any idle CPU in the target half */
+	cpu = scx_bpf_select_cpu_and(p, prev_cpu, 0, target_mask, 0);
+	if (cpu >= 0) {
+		*is_idle = true;
+		return cpu;
+	}
+
+	/*
+	 * 3. If no idle CPU found, distribute across the target mask to
+	 *    avoid piling all threads onto prev_cpu (which happens when
+	 *    many threads are spawned from the same parent).
+	 */
+	*is_idle = false;
+	cpu	 = bpf_cpumask_any_and_distribute(target_mask, p->cpus_ptr);
+	if (cpu >= 0 && cpu < nr_cpu_ids)
+		return cpu;
+
+	if (bpf_cpumask_test_cpu(prev_cpu, target_mask) &&
+	    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr))
+		return prev_cpu;
+
+	return -EINVAL;
+}
+
 /*
  * Compatibility helper to transparently use the built-in idle CPU
  * selection policy (if scx_bpf_select_cpu_and() is available) or fallback
@@ -897,7 +1017,7 @@ static s32 pick_atomic_dense_smt(const struct task_struct *p,
 				cpu	 = leader_cpu;
 				*is_idle = true;
 				goto before_return;
-			} else if (!need_idle/*  && !is_cpu_busy(leader_cpu) */) {
+			} else if (!need_idle /*  && !is_cpu_busy(leader_cpu) */) {
 				cpu	 = leader_cpu;
 				*is_idle = false;
 				goto before_return;
@@ -974,6 +1094,16 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	primary = cast_mask(primary_cpumask);
 	if (!primary)
 		return -EINVAL;
+
+	if (is_compute_dense(p)) {
+		cpu = pick_compute_dense_cpu(p, prev_cpu, is_idle);
+		if (cpu >= 0) {
+			if (cpu != prev_cpu)
+				dbg_msg("%s[%d] find cpu %d, prev_cpu %d",
+					p->comm, p->pid, cpu, prev_cpu);
+			return cpu;
+		}
+	}
 
 	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense)
 		dbg_msg("%s[%d] trying pick atomic_dense smt on try_direct_dispatch",
@@ -1617,6 +1747,39 @@ void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 	}
 
 	/*
+	 * Dispatch compute_dense tasks to their statically partitioned
+	 * SMT halves. When idle, dispatch directly to per-CPU DSQ.
+	 * When oversubscribed, dispatch to type-specific DSQ so only
+	 * CPUs in the correct cpumask will pull the task.
+	 */
+	if (is_compute_dense(p)) {
+		cpu = pick_compute_dense_cpu(p, prev_cpu, &is_idle);
+		if (cpu >= 0) {
+			if (cpu != prev_cpu)
+				dbg_msg("%s[%d] find cpu %d, prev_cpu %d",
+					p->comm, p->pid, cpu, prev_cpu);
+			if (is_idle) {
+				scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(cpu),
+							 task_slice(p, cpu),
+							 p->scx.dsq_vtime,
+							 enq_flags);
+				scx_bpf_kick_cpu(cpu, 0);
+			} else {
+				u8  hint   = get_compute_dense_mask(p);
+				u64 dsq_id = (hint & SCHED_COMPUTE_INT) ?
+						     int_dense_to_dsq(node) :
+						     simd_dense_to_dsq(node);
+				scx_bpf_dsq_insert_vtime(p, dsq_id,
+							 task_slice(p, cpu),
+							 p->scx.dsq_vtime,
+							 enq_flags);
+			}
+			__sync_fetch_and_add(&nr_shared_dispatches, 1);
+			return;
+		}
+	}
+
+	/*
 	 * Try to keep awakened tasks on the same CPU using the per-CPU DSQ
 	 * and use the per-node DSQ if the CPU is getting saturated, so
 	 * that tasks can attempt to migrate somewhere else.
@@ -1741,6 +1904,43 @@ void BPF_STRUCT_OPS(labeled_dispatch, s32 cpu, struct task_struct *prev)
 	if (scx_bpf_dsq_move_to_local(cpu_to_dsq(cpu)))
 		return;
 
+	/*
+	 * Try to consume compute-dense tasks from the type-specific DSQ.
+	 * Only pull tasks if this CPU belongs to the matching cpumask,
+	 * ensuring INT tasks run on INT CPUs and FP/SIMD tasks run on
+	 * SIMD CPUs for optimal SMT resource utilization.
+	 */
+	if (int_dense_cpumask &&
+	    bpf_cpumask_test_cpu(cpu, cast_mask(int_dense_cpumask))) {
+		struct task_struct *int_dense_t =
+			scx_bpf_dsq_peek(int_dense_to_dsq(node));
+		struct task_struct *global_t =
+			scx_bpf_dsq_peek(node_to_dsq(node));
+		if (!int_dense_t ||
+		    !bpf_cpumask_test_cpu(cpu, int_dense_t->cpus_ptr)) {
+			goto fallback;
+		}
+		if (!global_t ||
+		    int_dense_t->scx.dsq_vtime < global_t->scx.dsq_vtime)
+			if (scx_bpf_dsq_move_to_local(int_dense_to_dsq(node)))
+				return;
+	} else if (simd_dense_cpumask &&
+		   bpf_cpumask_test_cpu(cpu, cast_mask(simd_dense_cpumask))) {
+		struct task_struct *simd_dense_t =
+			scx_bpf_dsq_peek(simd_dense_to_dsq(node));
+		struct task_struct *global_t =
+			scx_bpf_dsq_peek(node_to_dsq(node));
+		if (!simd_dense_t ||
+		    !bpf_cpumask_test_cpu(cpu, simd_dense_t->cpus_ptr)) {
+			goto fallback;
+		}
+		if (!global_t ||
+		    simd_dense_t->scx.dsq_vtime < global_t->scx.dsq_vtime)
+			if (scx_bpf_dsq_move_to_local(simd_dense_to_dsq(node)))
+				return;
+	}
+
+fallback:
 	/*
 	 * Try to consume a task from the per-node DSQ.
 	 */
@@ -2101,8 +2301,9 @@ s32 BPF_STRUCT_OPS(labeled_init_task, struct task_struct *p,
 	struct task_ctx *tctx;
 	int		 err;
 
-	tctx = bpf_task_storage_get(&task_ctx_stor, p, 0,
-				    BPF_LOCAL_STORAGE_GET_F_CREATE);
+	p->scx.dsq_vtime = vtime_now;
+	tctx		 = bpf_task_storage_get(&task_ctx_stor, p, 0,
+						BPF_LOCAL_STORAGE_GET_F_CREATE);
 	if (!tctx)
 		return -ENOMEM;
 
@@ -2210,7 +2411,55 @@ int enable_primary_cpu(struct cpu_arg *input)
 	}
 	bpf_rcu_read_unlock();
 
-	return err;
+	return 0;
+}
+
+SEC("syscall")
+int enable_int_dense_cpu(struct cpu_arg *input)
+{
+	struct bpf_cpumask *mask;
+	int		    err = 0;
+
+	err			= init_cpumask(&int_dense_cpumask);
+	if (err)
+		return err;
+
+	bpf_rcu_read_lock();
+	mask = int_dense_cpumask;
+	if (mask) {
+		s32 cpu = input->cpu_id;
+		if (cpu < 0)
+			bpf_cpumask_clear(mask);
+		else
+			bpf_cpumask_set_cpu(cpu, mask);
+	}
+	bpf_rcu_read_unlock();
+
+	return 0;
+}
+
+SEC("syscall")
+int enable_simd_dense_cpu(struct cpu_arg *input)
+{
+	struct bpf_cpumask *mask;
+	int		    err = 0;
+
+	err			= init_cpumask(&simd_dense_cpumask);
+	if (err)
+		return err;
+
+	bpf_rcu_read_lock();
+	mask = simd_dense_cpumask;
+	if (mask) {
+		s32 cpu = input->cpu_id;
+		if (cpu < 0)
+			bpf_cpumask_clear(mask);
+		else
+			bpf_cpumask_set_cpu(cpu, mask);
+	}
+	bpf_rcu_read_unlock();
+
+	return 0;
 }
 
 /*
@@ -2454,6 +2703,23 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(labeled_init)
 		err = scx_bpf_create_dsq(node_to_dsq(node), node);
 		if (err) {
 			scx_bpf_error("failed to create DSQ %d: %d", node, err);
+			return err;
+		}
+	}
+
+	/* Create per-node compute-dense DSQs */
+	bpf_for(node, 0, __COMPAT_scx_bpf_nr_node_ids())
+	{
+		err = scx_bpf_create_dsq(int_dense_to_dsq(node), node);
+		if (err) {
+			scx_bpf_error("failed to create int_dense DSQ %d: %d",
+				      node, err);
+			return err;
+		}
+		err = scx_bpf_create_dsq(simd_dense_to_dsq(node), node);
+		if (err) {
+			scx_bpf_error("failed to create simd_dense DSQ %d: %d",
+				      node, err);
 			return err;
 		}
 	}

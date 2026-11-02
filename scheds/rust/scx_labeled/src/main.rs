@@ -573,6 +573,53 @@ impl<'a> Scheduler<'a> {
             }),
             ..Default::default()
         };
+
+        let out = prog.test_run(input).unwrap();
+        if out.return_value != 0 {
+            return Err(out.return_value);
+        }
+
+        Ok(())
+    }
+
+    fn enable_int_dense_cpu(skel: &mut BpfSkel<'_>, cpu: i32) -> Result<(), u32> {
+        let prog = &mut skel.progs.enable_int_dense_cpu;
+        let mut args = cpu_arg {
+            cpu_id: cpu as c_int,
+        };
+        let input = ProgramInput {
+            context_in: Some(unsafe {
+                std::slice::from_raw_parts_mut(
+                    &mut args as *mut _ as *mut u8,
+                    std::mem::size_of_val(&args),
+                )
+            }),
+            ..Default::default()
+        };
+        
+        let out = prog.test_run(input).unwrap();
+        if out.return_value != 0 {
+            return Err(out.return_value);
+        }
+
+        Ok(())
+    }
+
+    fn enable_simd_dense_cpu(skel: &mut BpfSkel<'_>, cpu: i32) -> Result<(), u32> {
+        let prog = &mut skel.progs.enable_simd_dense_cpu;
+        let mut args = cpu_arg {
+            cpu_id: cpu as c_int,
+        };
+        let input = ProgramInput {
+            context_in: Some(unsafe {
+                std::slice::from_raw_parts_mut(
+                    &mut args as *mut _ as *mut u8,
+                    std::mem::size_of_val(&args),
+                )
+            }),
+            ..Default::default()
+        };
+        
         let out = prog.test_run(input).unwrap();
         if out.return_value != 0 {
             return Err(out.return_value);
@@ -617,12 +664,22 @@ impl<'a> Scheduler<'a> {
         if let Err(err) = Self::enable_primary_cpu(skel, -1) {
             bail!("failed to reset primary domain: error {}", err);
         }
+        Self::enable_int_dense_cpu(skel, -1).ok();
+        Self::enable_simd_dense_cpu(skel, -1).ok();
+
+        let half = *NR_CPU_IDS / 2;
 
         // Update primary scheduling domain.
         for cpu in 0..*NR_CPU_IDS {
             if domain.test_cpu(cpu) {
                 if let Err(err) = Self::enable_primary_cpu(skel, cpu as i32) {
                     bail!("failed to add CPU {} to primary domain: error {}", cpu, err);
+                }
+
+                if cpu < half {
+                    Self::enable_int_dense_cpu(skel, cpu as i32).ok();
+                } else {
+                    Self::enable_simd_dense_cpu(skel, cpu as i32).ok();
                 }
             }
         }
