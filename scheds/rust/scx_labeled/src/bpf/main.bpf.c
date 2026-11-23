@@ -390,6 +390,13 @@ struct task_ctx {
 	 */
 	u64 unshared_magic;
 	u32 unshared_extend_slice_cnt;
+
+	/*
+	 * Atomic magic registered when the task became runnable. quiescent
+	 * must release this exact key even if the task's hint changed while
+	 * it was running.
+	 */
+	u64 atomic_magic;
 };
 
 /* Map that contains task-local storage. */
@@ -429,6 +436,69 @@ struct {
 	__type(value, u32); // waiter count
 	__uint(max_entries, 256);
 } unshared_refcount SEC(".maps");
+
+static void atomic_hint_release(u64 magic)
+{
+	u32 *ref;
+
+	if (!magic)
+		return;
+	ref = bpf_map_lookup_elem(&atomic_refcount, &magic);
+	if (ref && __sync_sub_and_fetch(ref, 1) == 0) {
+		bpf_map_delete_elem(&atomic_leader_cpu, &magic);
+		bpf_map_delete_elem(&atomic_refcount, &magic);
+	}
+}
+
+static void atomic_hint_register(u64 magic, u32 cpu)
+{
+	u32 one = 1;
+	u32 *ref;
+
+	if (!magic)
+		return;
+	bpf_map_update_elem(&atomic_leader_cpu, &magic, &cpu, BPF_NOEXIST);
+	ref = bpf_map_lookup_elem(&atomic_refcount, &magic);
+	if (ref) {
+		__sync_fetch_and_add(ref, 1);
+		return;
+	}
+	if (bpf_map_update_elem(&atomic_refcount, &magic, &one, BPF_NOEXIST)) {
+		ref = bpf_map_lookup_elem(&atomic_refcount, &magic);
+		if (ref)
+			__sync_fetch_and_add(ref, 1);
+	}
+}
+
+static void unshared_waiter_add(u64 magic)
+{
+	u32 one = 1;
+	u32 *cnt;
+
+	if (!magic)
+		return;
+	cnt = bpf_map_lookup_elem(&unshared_refcount, &magic);
+	if (cnt) {
+		__sync_fetch_and_add(cnt, 1);
+		return;
+	}
+	if (bpf_map_update_elem(&unshared_refcount, &magic, &one, BPF_NOEXIST)) {
+		cnt = bpf_map_lookup_elem(&unshared_refcount, &magic);
+		if (cnt)
+			__sync_fetch_and_add(cnt, 1);
+	}
+}
+
+static void unshared_waiter_del(u64 magic)
+{
+	u32 *cnt;
+
+	if (!magic)
+		return;
+	cnt = bpf_map_lookup_elem(&unshared_refcount, &magic);
+	if (cnt && *cnt > 0 && __sync_sub_and_fetch(cnt, 1) == 0)
+		bpf_map_delete_elem(&unshared_refcount, &magic);
+}
 
 /*
  * Return true if the target task @p is a kernel thread.
@@ -2041,7 +2111,6 @@ static void update_cpu_load(struct task_struct *p, struct task_ctx *tctx)
 
 void BPF_STRUCT_OPS(labeled_running, struct task_struct *p)
 {
-	const s32	 cpu = scx_bpf_task_cpu(p);
 	struct task_ctx *tctx;
 
 	__sync_fetch_and_add(&nr_running, 1);
@@ -2142,48 +2211,46 @@ void BPF_STRUCT_OPS(labeled_runnable, struct task_struct *p, u64 enq_flags)
 	const struct task_struct *current = (void *)bpf_get_current_task_btf();
 	struct task_ctx		 *tctx;
 
-	if (rr_sched)
-		return;
-
 	tctx = try_lookup_task_ctx(p);
 	if (!tctx)
 		return;
 
-	tctx->exec_runtime = 0;
-	tctx->waker_pid	   = current->pid;
 	/*
 	 * unshared_magic should be cleared when task is awaken.
 	 */
 	if (tctx->unshared_magic) {
-		u64  magic = tctx->unshared_magic;
-		u32 *waiter_cnt =
-			bpf_map_lookup_elem(&unshared_refcount, &magic);
-		if (waiter_cnt && *waiter_cnt > 0) {
-			if (__sync_sub_and_fetch(waiter_cnt, 1) == 0) {
-				bpf_map_delete_elem(&unshared_refcount, &magic);
-			}
-		}
+		u64 magic = tctx->unshared_magic;
+
+		unshared_waiter_del(magic);
 		tctx->unshared_magic = 0;
 		dbg_msg("%s[%d] runnable, magic = 0x%x", p->comm, p->pid,
 			magic);
 	}
 	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense) {
 		u64 magic = p->sched_hint_kaddr->atomic_magic;
-		if (magic) {
-			u32 cpu_val = cpu;
-			bpf_map_update_elem(&atomic_leader_cpu, &magic,
-					    &cpu_val, BPF_NOEXIST);
-			u32 *ref =
-				bpf_map_lookup_elem(&atomic_refcount, &magic);
-			if (ref) {
-				__sync_fetch_and_add(ref, 1);
-			} else {
-				u32 one = 1;
-				bpf_map_update_elem(&atomic_refcount, &magic,
-						    &one, BPF_NOEXIST);
+
+		if (tctx->atomic_magic && tctx->atomic_magic != magic) {
+			atomic_hint_release(tctx->atomic_magic);
+			tctx->atomic_magic = 0;
+		}
+		if (!tctx->atomic_magic && magic) {
+			s32 cpu = scx_bpf_task_cpu(p);
+
+			if (cpu >= 0) {
+				atomic_hint_register(magic, (u32)cpu);
+				tctx->atomic_magic = magic;
 			}
 		}
+	} else if (tctx->atomic_magic) {
+		atomic_hint_release(tctx->atomic_magic);
+		tctx->atomic_magic = 0;
 	}
+
+	if (rr_sched)
+		return;
+
+	tctx->exec_runtime = 0;
+	tctx->waker_pid	   = current->pid;
 }
 
 void BPF_STRUCT_OPS(labeled_quiescent, struct task_struct *p, u64 deq_flags)
@@ -2192,8 +2259,14 @@ void BPF_STRUCT_OPS(labeled_quiescent, struct task_struct *p, u64 deq_flags)
 	s64		 delta_t;
 	struct task_ctx *tctx;
 
-	if (rr_sched || !max_avg_nvcsw)
+	tctx = try_lookup_task_ctx(p);
+	if (!tctx)
 		return;
+
+	if (tctx->atomic_magic) {
+		atomic_hint_release(tctx->atomic_magic);
+		tctx->atomic_magic = 0;
+	}
 
 	/*
 	 * Update voluntary context switch rate only on task sleep events.
@@ -2201,40 +2274,19 @@ void BPF_STRUCT_OPS(labeled_quiescent, struct task_struct *p, u64 deq_flags)
 	if (!(deq_flags & SCX_DEQ_SLEEP))
 		return;
 
-	tctx = try_lookup_task_ctx(p);
-	if (!tctx)
-		return;
-
-	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense) {
-		u64 magic = p->sched_hint_kaddr->atomic_magic;
-		if (magic) {
-			u32 *ref =
-				bpf_map_lookup_elem(&atomic_refcount, &magic);
-			if (ref && __sync_sub_and_fetch(ref, 1) == 0) {
-				bpf_map_delete_elem(&atomic_leader_cpu, &magic);
-				bpf_map_delete_elem(&atomic_refcount, &magic);
-			}
-		}
-	}
 	if (p->sched_hint_kaddr && p->sched_hint_kaddr->unshared) {
 		u64 magic = p->sched_hint_kaddr->unshared_magic;
+
 		if (magic) {
-			u32 *waiter_cnt =
-				bpf_map_lookup_elem(&unshared_refcount, &magic);
-			if (waiter_cnt) {
-				__sync_fetch_and_add(waiter_cnt, 1);
-			} else {
-				u32 cnt = 1;
-				bpf_map_update_elem(&unshared_refcount, &magic,
-						    &cnt, BPF_NOEXIST);
-			}
+			unshared_waiter_add(magic);
 			tctx->unshared_magic = magic;
-			dbg_msg("%s[%d] is blocked, magic = 0x%x, waiter_cnt = %p",
-				p->comm, p->pid, magic,
-				bpf_map_lookup_elem(&unshared_refcount,
-						    &magic));
+			dbg_msg("%s[%d] is blocked, magic = 0x%x", p->comm,
+				p->pid, magic);
 		}
 	}
+
+	if (rr_sched || !max_avg_nvcsw)
+		return;
 
 	/*
 	 * Refresh the average rate of voluntary context switches.
