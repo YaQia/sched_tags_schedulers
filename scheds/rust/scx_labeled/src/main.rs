@@ -233,13 +233,6 @@ struct Opts {
     #[clap(short = 'T', long, action = clap::ArgAction::SetTrue)]
     tickless: bool,
 
-    /// Enable round-robin scheduling.
-    ///
-    /// Each task is given a fixed time slice (defined by --slice-us) and run in a cyclic, fair
-    /// order.
-    #[clap(short = 'R', long, action = clap::ArgAction::SetTrue)]
-    rr_sched: bool,
-
     /// Disable in-kernel idle CPU selection policy.
     ///
     /// Set this option to disable the in-kernel built-in idle CPU selection policy and rely on the
@@ -465,7 +458,6 @@ impl<'a> Scheduler<'a> {
         rodata.debug = opts.debug;
         rodata.smt_enabled = smt_enabled;
         rodata.numa_disabled = numa_disabled;
-        rodata.rr_sched = opts.rr_sched;
         rodata.local_pcpu = opts.local_pcpu;
         rodata.direct_dispatch = opts.direct_dispatch;
         rodata.sticky_cpu = opts.sticky_cpu;

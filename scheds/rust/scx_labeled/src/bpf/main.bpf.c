@@ -45,9 +45,6 @@ char		   _license[] SEC("license") = "GPL";
 /* Report additional debugging information */
 const volatile bool debug;
 
-/* Enable round-robin mode */
-const volatile bool rr_sched;
-
 /* Primary domain includes all CPU */
 const volatile bool primary_all = true;
 
@@ -718,9 +715,6 @@ scale_by_task_normalized_weight_inverse(const struct task_struct *p, u64 value)
 static void update_task_deadline(struct task_struct *p, struct task_ctx *tctx)
 {
 	u64 vtime_min, max_sleep, lag_scale;
-
-	if (rr_sched)
-		return;
 
 	/*
 	 * Evaluate the scaling factor for the maximum time budget that a
@@ -1467,7 +1461,7 @@ s32 BPF_STRUCT_OPS(labeled_select_cpu, struct task_struct *p, s32 prev_cpu,
 		return -ENOENT;
 
 	cpu = pick_idle_cpu(p, tctx, prev_cpu, wake_flags, &is_idle);
-	if (rr_sched || (is_idle && can_direct_dispatch(cpu))) {
+	if (is_idle && can_direct_dispatch(cpu)) {
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p, cpu), 0);
 		__sync_fetch_and_add(&nr_direct_dispatches, 1);
 	}
@@ -1728,39 +1722,6 @@ static bool can_enqueue_to_cpu(const struct task_struct *p, s32 cpu)
 }
 
 /*
- * Enqueue a task when running in round-robin mode.
- */
-static void rr_enqueue(struct task_struct *p, struct task_ctx *tctx,
-		       s32 prev_cpu, u64 enq_flags)
-{
-	bool is_idle;
-	s32  cpu;
-
-	/*
-	 * Attempt to migrate on another CPU on wakeup or if the task has
-	 * been re-enqueued due to a higher priority class stealing the
-	 * CPU, otherwise always prefer running on the same CPU.
-	 */
-	if (!scx_bpf_task_running(p) || (enq_flags & SCX_ENQ_REENQ)) {
-		if (is_pcpu_task(p)) {
-			if (scx_bpf_test_and_clear_cpu_idle(prev_cpu))
-				scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
-		} else {
-			cpu = pick_idle_cpu(p, tctx, prev_cpu, 0, &is_idle);
-			if (is_idle) {
-				scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
-						   task_slice(p, cpu),
-						   enq_flags);
-				scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
-				return;
-			}
-		}
-	}
-	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p, prev_cpu),
-			   enq_flags);
-}
-
-/*
  * Dispatch all the other tasks that were not dispatched directly in
  * select_cpu().
  */
@@ -1777,14 +1738,6 @@ void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 	tctx = try_lookup_task_ctx(p);
 	if (!tctx)
 		return;
-
-	/*
-	 * Keep reusing the same CPU in round-robin mode.
-	 */
-	if (rr_sched) {
-		rr_enqueue(p, tctx, prev_cpu, enq_flags);
-		return;
-	}
 
 	/*
 	 * No need to update the task's deadline if it was re-enqueued due
@@ -1919,12 +1872,6 @@ static bool keep_running(const struct task_struct *p, s32 cpu)
 	 * is disabled).
 	 */
 	if (!smt_enabled)
-		return true;
-
-	/*
-	 * Keep running on the same CPU if round-robin mode is enabled.
-	 */
-	if (rr_sched)
 		return true;
 
 	/*
@@ -2135,7 +2082,7 @@ void BPF_STRUCT_OPS(labeled_running, struct task_struct *p)
 	 * Update the global vruntime as a new task is starting to use a
 	 * CPU.
 	 */
-	if (!rr_sched && time_before(vtime_now, p->scx.dsq_vtime))
+	if (time_before(vtime_now, p->scx.dsq_vtime))
 		vtime_now = p->scx.dsq_vtime;
 }
 
@@ -2152,30 +2099,28 @@ void BPF_STRUCT_OPS(labeled_stopping, struct task_struct *p, bool runnable)
 
 	__sync_fetch_and_sub(&nr_running, 1);
 
-	if (!rr_sched) {
-		tctx = try_lookup_task_ctx(p);
-		if (!tctx)
-			return;
+	tctx = try_lookup_task_ctx(p);
+	if (!tctx)
+		return;
 
-		/*
-		 * Evaluate the time slice used by the task.
-		 */
-		slice = MIN(now - tctx->last_run_at, slice_max);
+	/*
+	 * Evaluate the time slice used by the task.
+	 */
+	slice = MIN(now - tctx->last_run_at, slice_max);
 
-		/*
-		 * Update task's execution time (exec_runtime), but never
-		 * account more than @run_lag to prevent excessive
-		 * de-prioritization of CPU-intensive tasks (which could
-		 * lead to starvation).
-		 */
-		tctx->exec_runtime = MIN(tctx->exec_runtime + slice, run_lag);
+	/*
+	 * Update task's execution time (exec_runtime), but never
+	 * account more than @run_lag to prevent excessive
+	 * de-prioritization of CPU-intensive tasks (which could
+	 * lead to starvation).
+	 */
+	tctx->exec_runtime = MIN(tctx->exec_runtime + slice, run_lag);
 
-		/*
-		 * Update task's vruntime.
-		 */
-		p->scx.dsq_vtime +=
-			scale_by_task_normalized_weight_inverse(p, slice);
-	}
+	/*
+	 * Update task's vruntime.
+	 */
+	p->scx.dsq_vtime +=
+		scale_by_task_normalized_weight_inverse(p, slice);
 
 	if (runnable && p->sched_hint_kaddr && p->sched_hint_kaddr->unshared) {
 		u64  magic = p->sched_hint_kaddr->unshared_magic;
@@ -2246,9 +2191,6 @@ void BPF_STRUCT_OPS(labeled_runnable, struct task_struct *p, u64 enq_flags)
 		tctx->atomic_magic = 0;
 	}
 
-	if (rr_sched)
-		return;
-
 	tctx->exec_runtime = 0;
 	tctx->waker_pid	   = current->pid;
 }
@@ -2285,7 +2227,7 @@ void BPF_STRUCT_OPS(labeled_quiescent, struct task_struct *p, u64 deq_flags)
 		}
 	}
 
-	if (rr_sched || !max_avg_nvcsw)
+	if (!max_avg_nvcsw)
 		return;
 
 	/*
@@ -2319,8 +2261,7 @@ void BPF_STRUCT_OPS(labeled_enable, struct task_struct *p)
 	/*
 	 * Initialize the task vruntime to the current global vruntime.
 	 */
-	if (!rr_sched)
-		p->scx.dsq_vtime = vtime_now;
+	p->scx.dsq_vtime = vtime_now;
 }
 
 static int init_cpumask(struct bpf_cpumask **cpumask)
