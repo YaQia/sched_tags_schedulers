@@ -8,8 +8,9 @@
 #define MAX_VTIME (~0ULL)
 
 #define DSQ_FLAG_NODE (1LLU << 32)
-#define DSQ_FLAG_INT_DENSE (2LLU << 32)
-#define DSQ_FLAG_SIMD_DENSE (3LLU << 32)
+
+/* Maximum number of node-DSQ candidates inspected per dispatch. */
+#define TAG_SCAN_MAX 16
 
 extern unsigned CONFIG_HZ __kconfig;
 
@@ -162,6 +163,10 @@ volatile s64 cpufreq_perf_lvl;
  * Scheduling statistics.
  */
 volatile u64 nr_kthread_dispatches, nr_direct_dispatches, nr_shared_dispatches;
+volatile u64 nr_tag_conflict;
+volatile u64 nr_tag_scan_len, nr_tag_ideal_hits, nr_tag_fallbacks;
+volatile u64 nr_tag_scan_exceeded;
+volatile u64 nr_tagged;
 
 /*
  * Amount of currently running tasks.
@@ -327,6 +332,7 @@ struct cpu_ctx {
 	struct bpf_cpumask __kptr *smt_cpumask;
 	struct bpf_cpumask __kptr *l2_cpumask;
 	struct bpf_cpumask __kptr *l3_cpumask;
+	struct bpf_cpumask __kptr *tag_scratch;
 };
 
 struct {
@@ -346,6 +352,22 @@ struct cpu_ctx *try_lookup_cpu_ctx(s32 cpu)
 }
 
 /*
+ * Identity of one memory tag registration.
+ *
+ * global: mm = 0, magic = user supplied object id.
+ * local : mm = task's mm, magic = per-process hot page set hash.
+ *
+ * The mm pointer is only used as an opaque identity token (never
+ * dereferenced), so it also distinguishes parent and child after fork() even
+ * though both inherit the same per-process hash salt.  For a global key the
+ * mm field stays zero.
+ */
+struct memory_key {
+	u64 mm;
+	u64 magic;
+};
+
+/*
  * Per-task local storage.
  *
  * This contain all the per-task information used internally by the BPF code.
@@ -357,6 +379,7 @@ struct task_ctx {
 	struct bpf_cpumask __kptr *cpumask;
 	struct bpf_cpumask __kptr *l2_cpumask;
 	struct bpf_cpumask __kptr *l3_cpumask;
+	struct bpf_cpumask __kptr *tag_cpumask;
 
 	/*
 	 * Task's average used time slice.
@@ -394,6 +417,19 @@ struct task_ctx {
 	 * it was running.
 	 */
 	u64 atomic_magic;
+
+	/*
+	 * Memory key registered when the task became runnable.  quiescent
+	 * releases this exact key; it must not be recomputed from the hint
+	 * because the hint is already gone by the time an exiting task is
+	 * dequeued.
+	 */
+	struct memory_key memory_key;
+
+	/*
+	 * True when tag_cpumask holds a non-empty composed tag mask.
+	 */
+	u8 has_tag_mask;
 };
 
 /* Map that contains task-local storage. */
@@ -465,6 +501,94 @@ static void atomic_hint_register(u64 magic, u32 cpu)
 		if (ref)
 			__sync_fetch_and_add(ref, 1);
 	}
+}
+
+/*
+ * Memory leader and runnable refcount, keyed by { mm, magic }.
+ *
+ * mm == 0 selects the global namespace; otherwise the key is scoped to one
+ * address space.  The leader is a soft placement anchor: it is deleted as
+ * soon as the last runnable task releases the key.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct memory_key);
+	__type(value, u32); // leader CPU
+	__uint(max_entries, 1024);
+} memory_leader_cpu SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct memory_key);
+	__type(value, u32); // task count
+	__uint(max_entries, 1024);
+} memory_refcount SEC(".maps");
+
+static void memory_hint_release(struct task_ctx *tctx)
+{
+	struct memory_key key = tctx->memory_key;
+	u32 *ref;
+
+	if (!key.magic)
+		return;
+	ref = bpf_map_lookup_elem(&memory_refcount, &key);
+	if (ref && __sync_sub_and_fetch(ref, 1) == 0) {
+		bpf_map_delete_elem(&memory_leader_cpu, &key);
+		bpf_map_delete_elem(&memory_refcount, &key);
+	}
+	tctx->memory_key.mm = 0;
+	tctx->memory_key.magic = 0;
+}
+
+/*
+ * Build the runtime key from the task's current hint.  Returns false when the
+ * hint is inactive or does not yield a usable key (zero magic, or a local
+ * hint on a task without mm).
+ */
+static bool memory_key_from_hint(const struct task_struct *p,
+				 struct memory_key *key)
+{
+	const struct sched_hint *hint = p->sched_hint_kaddr;
+	u8			  state;
+
+	if (!hint)
+		return false;
+	state = hint->memory_dense;
+	if (!(state & (SCHED_MEMORY_READ_MOSTLY | SCHED_MEMORY_WRITE_HEAVY)))
+		return false;
+	if (!hint->memory_magic)
+		return false;
+
+	key->magic = hint->memory_magic;
+	if (state & SCHED_MEMORY_GLOBAL) {
+		key->mm = 0;
+	} else {
+		key->mm = (u64)p->mm;
+		if (!key->mm)
+			return false;
+	}
+	return true;
+}
+
+static void memory_hint_register(struct task_ctx *tctx,
+				 const struct memory_key *key, u32 cpu)
+{
+	u32 one = 1;
+	u32 *ref;
+
+	if (!key->magic)
+		return;
+	bpf_map_update_elem(&memory_leader_cpu, key, &cpu, BPF_NOEXIST);
+	ref = bpf_map_lookup_elem(&memory_refcount, key);
+	if (ref) {
+		__sync_fetch_and_add(ref, 1);
+	} else if (bpf_map_update_elem(&memory_refcount, key, &one,
+				       BPF_NOEXIST)) {
+		ref = bpf_map_lookup_elem(&memory_refcount, key);
+		if (ref)
+			__sync_fetch_and_add(ref, 1);
+	}
+	tctx->memory_key = *key;
 }
 
 static void unshared_waiter_add(u64 magic)
@@ -605,22 +729,6 @@ static inline u64 cpu_to_dsq(s32 cpu)
 static inline u64 node_to_dsq(int node)
 {
 	return DSQ_FLAG_NODE | node;
-}
-
-/*
- * Return the DSQ for INT-dense tasks associated to @node.
- */
-static inline u64 int_dense_to_dsq(int node)
-{
-	return DSQ_FLAG_INT_DENSE | node;
-}
-
-/*
- * Return the DSQ for SIMD/FP-dense tasks associated to @node.
- */
-static inline u64 simd_dense_to_dsq(int node)
-{
-	return DSQ_FLAG_SIMD_DENSE | node;
 }
 
 /*
@@ -932,88 +1040,50 @@ static inline u8 get_compute_dense_mask(const struct task_struct *p)
 	return p->sched_hint_kaddr->compute_dense;
 }
 
-/*
- * For a compute-dense task, pick a CPU from the statically partitioned SMT mask.
- */
-static s32 pick_compute_dense_cpu(struct task_struct *p, s32 prev_cpu,
-				  bool *is_idle)
+static inline bool is_atomic_dense(const struct task_struct *p)
 {
-	if (!is_compute_dense(p))
-		return -EINVAL;
+	return p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense;
+}
 
-	u8		      hint = get_compute_dense_mask(p);
-	s32		      cpu;
-	const struct cpumask *target_mask = NULL;
+static inline u64 get_atomic_dense_magic(const struct task_struct *p)
+{
+	if (!p->sched_hint_kaddr)
+		return 0;
+	return p->sched_hint_kaddr->atomic_magic;
+}
 
-	if ((hint & SCHED_COMPUTE_INT) && int_dense_cpumask) {
-		target_mask = cast_mask(int_dense_cpumask);
-	} else if ((hint & (SCHED_COMPUTE_FLOAT | SCHED_COMPUTE_SIMD)) &&
-		   simd_dense_cpumask) {
-		target_mask = cast_mask(simd_dense_cpumask);
-	}
+static inline bool is_memory_dense(const struct task_struct *p)
+{
+	return p->sched_hint_kaddr && p->sched_hint_kaddr->memory_dense;
+}
 
-	if (!target_mask)
-		return -EINVAL;
+static inline u8 get_memory_dense_state(const struct task_struct *p)
+{
+	if (!p->sched_hint_kaddr)
+		return 0;
+	return p->sched_hint_kaddr->memory_dense;
+}
 
-	/*
-	 * 1. If prev_cpu is still in the correct half and idle, use it.
-	 *    If not, tries prev_cpu's smt CPU.
-	 */
-	if (bpf_cpumask_test_cpu(prev_cpu, target_mask) &&
-	    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr)) {
-		if (scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
-			*is_idle = true;
-			return prev_cpu;
-		}
-	} else if (smt_enabled) {
-		struct cpu_ctx *cctx = try_lookup_cpu_ctx(prev_cpu);
-		if (!cctx)
-			goto target_mask_select;
+/*
+ * AND @p's compute half into @mask.  Return true if a half was applied.
+ */
+static bool compute_dense_mask(const struct task_struct *p,
+			       struct bpf_cpumask *mask)
+{
+	const struct cpumask *half = NULL;
+	u8 hint = get_compute_dense_mask(p);
 
-		const struct cpumask *smt_mask = cast_mask(cctx->smt_cpumask);
-		if (!smt_mask)
-			goto target_mask_select;
+	if ((hint & SCHED_COMPUTE_INT) && int_dense_cpumask)
+		half = cast_mask(int_dense_cpumask);
+	else if ((hint & (SCHED_COMPUTE_FLOAT | SCHED_COMPUTE_SIMD)) &&
+		 simd_dense_cpumask)
+		half = cast_mask(simd_dense_cpumask);
 
-		const s32 prev_cpu_smt = bpf_cpumask_any_distribute(smt_mask);
-		if (prev_cpu_smt >= nr_cpu_ids ||
-		    !bpf_cpumask_test_cpu(prev_cpu_smt, p->cpus_ptr) ||
-		    !bpf_cpumask_test_cpu(prev_cpu_smt, target_mask))
-			goto target_mask_select;
+	if (!half)
+		return false;
 
-		if (scx_bpf_test_and_clear_cpu_idle(prev_cpu_smt)) {
-			*is_idle = true;
-			return prev_cpu_smt;
-		} else if (scx_bpf_dsq_nr_queued(cpu_to_dsq(prev_cpu_smt)) +
-			   scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | prev_cpu_smt) <= 0) {
-			/* Cache friendly scheduling. */
-			*is_idle = false;
-			return prev_cpu_smt;
-		}
-	}
-
-target_mask_select:
-	/* 2. Try to find any idle CPU in the target half */
-	cpu = scx_bpf_select_cpu_and(p, prev_cpu, 0, target_mask, 0);
-	if (cpu >= 0) {
-		*is_idle = true;
-		return cpu;
-	}
-
-	/*
-	 * 3. If no idle CPU found, distribute across the target mask to
-	 *    avoid piling all threads onto prev_cpu (which happens when
-	 *    many threads are spawned from the same parent).
-	 */
-	*is_idle = false;
-	cpu	 = bpf_cpumask_any_and_distribute(target_mask, p->cpus_ptr);
-	if (cpu >= 0 && cpu < nr_cpu_ids)
-		return cpu;
-
-	if (bpf_cpumask_test_cpu(prev_cpu, target_mask) &&
-	    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr))
-		return prev_cpu;
-
-	return -EINVAL;
+	bpf_cpumask_and(mask, cast_mask(mask), half);
+	return true;
 }
 
 /*
@@ -1053,87 +1123,243 @@ static s32 pick_idle_cpu_builtin(struct task_struct *p, s32 prev_cpu,
 
 static bool is_cpu_busy(s32 cpu);
 /*
- * Pick a SMT core of an atomic dense CPU core.
- * Return -EINVAL/-ENOMEM for failure, [0, nr_cpu_ids) for success.
+ * AND @p's atomic core into @mask.  Return true if applied.
  */
-static s32 pick_atomic_dense_smt(const struct task_struct *p,
-				 const u32 prev_cpu, bool *is_idle,
-				 const bool need_idle)
+static bool atomic_dense_mask(const struct task_struct *p,
+			      struct bpf_cpumask *mask)
 {
-	struct sched_hint *hint	 = p->sched_hint_kaddr;
-	const u64	   magic = hint->atomic_magic;
-	if (!smt_enabled || !hint || !hint->atomic_dense || !magic)
-		return -EINVAL;
+	struct cpu_ctx *cctx;
+	u32	       *leader;
+	u64		magic;
 
-	dbg_msg("%s[%d] is atomic_dense, magic: 0x%x", p->comm, p->pid, magic);
+	if (!smt_enabled)
+		return false;
 
-	s32  cpu    = -EINVAL;
-	u32 *leader = bpf_map_lookup_elem(&atomic_leader_cpu, &magic);
-	if (leader) {
-		const s32 leader_cpu = *leader;
-		dbg_msg("%s[%d] found leader CPU: %d", p->comm, p->pid,
-			leader_cpu);
-		const bool leader_allowed =
-			bpf_cpumask_test_cpu(leader_cpu, p->cpus_ptr);
+	magic = get_atomic_dense_magic(p);
+	if (!magic)
+		return false;
 
-		if (leader_allowed) {
-			if (scx_bpf_test_and_clear_cpu_idle(leader_cpu)) {
-				cpu	 = leader_cpu;
-				*is_idle = true;
-				goto before_return;
-			} else if (!need_idle /*  && !is_cpu_busy(leader_cpu) */) {
-				cpu	 = leader_cpu;
-				*is_idle = false;
-				goto before_return;
-			}
-		}
+	leader = bpf_map_lookup_elem(&atomic_leader_cpu, &magic);
+	if (!leader)
+		return false;
 
-		struct cpu_ctx *cctx = try_lookup_cpu_ctx(leader_cpu);
-		if (!cctx)
-			goto before_return;
+	cctx = try_lookup_cpu_ctx(*leader);
+	if (!cctx || !cctx->smt_cpumask)
+		return false;
 
-		const struct cpumask *smt_mask = cast_mask(cctx->smt_cpumask);
-		if (!smt_mask)
-			goto before_return;
+	bpf_cpumask_and(mask, cast_mask(mask), cast_mask(cctx->smt_cpumask));
+	return true;
+}
 
-		const s32 smt_cpu = bpf_cpumask_any_distribute(smt_mask);
-		if (smt_cpu >= nr_cpu_ids)
-			goto before_return;
+/*
+ * AND @p's memory ideal range into @mask.  WRITE_HEAVY uses the leader
+ * core; READ_MOSTLY uses the leader LLC with the leader core excluded.
+ * Return true if applied.
+ */
+static bool memory_dense_mask(const struct task_struct *p,
+			      struct bpf_cpumask *mask)
+{
+	const struct cpumask *range;
+	struct bpf_cpumask *scratch;
+	struct cpu_ctx *cctx, *cur;
+	struct memory_key key;
+	u32 *leader;
+	u8 state;
+	s32 cpu, i;
 
-		const bool smt_allowed =
-			bpf_cpumask_test_cpu(smt_cpu, p->cpus_ptr);
+	if (!memory_key_from_hint(p, &key))
+		return false;
 
-		if (smt_allowed) {
-			if (scx_bpf_test_and_clear_cpu_idle(smt_cpu)) {
-				cpu	 = smt_cpu;
-				*is_idle = true;
-			} else if (!need_idle /*  && !is_cpu_busy(smt_cpu) */) {
-				// TODO: add a filter to prevent the CPU goes too busy
-				cpu	 = smt_cpu;
-				*is_idle = false;
-			} else if (!need_idle) {
-				if (leader_allowed)
-					cpu = bpf_get_prandom_u32() % 2 ?
-						      smt_cpu :
-						      leader_cpu;
-				else
-					cpu = smt_cpu;
-				*is_idle = false;
-			}
-		}
-	}
-before_return:
-	if (cpu < 0) {
-		u32 new_leader = prev_cpu;
-		bpf_map_update_elem(&atomic_leader_cpu, &magic, &new_leader,
-				    BPF_NOEXIST);
-	} else {
-		dbg_msg("%s[%d] found CPU %d (%s)", p->comm, p->pid, cpu,
-			*is_idle ? "idle" : "busy");
+	leader = bpf_map_lookup_elem(&memory_leader_cpu, &key);
+	if (!leader)
+		return false;
+
+	cctx = try_lookup_cpu_ctx(*leader);
+	if (!cctx)
+		return false;
+
+	state = get_memory_dense_state(p);
+
+	if (state & SCHED_MEMORY_WRITE_HEAVY) {
+		if (!cctx->smt_cpumask)
+			return false;
+		bpf_cpumask_and(mask, cast_mask(mask),
+				cast_mask(cctx->smt_cpumask));
+		return true;
 	}
 
-	dbg_msg("%s[%d] pick_atomic_dense_smt returned", p->comm, p->pid, cpu);
-	return cpu;
+	/*
+	 * READ_MOSTLY: same LLC, different physical core.  If LLC topology
+	 * is unavailable, fall back to the leader core.
+	 */
+	range = cctx->l3_cpumask ? cast_mask(cctx->l3_cpumask) :
+				   (cctx->smt_cpumask ?
+					    cast_mask(cctx->smt_cpumask) : NULL);
+	if (!range)
+		return false;
+
+	bpf_cpumask_and(mask, cast_mask(mask), range);
+
+	if (!cctx->l3_cpumask || !cctx->smt_cpumask)
+		return true;
+
+	/*
+	 * Subtract the leader core from the LLC mask using the per-CPU
+	 * scratch.  The core mask is tiny, so iterate its set bits.
+	 */
+	cur = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
+	scratch = cur ? cur->tag_scratch : NULL;
+	if (scratch) {
+		bpf_cpumask_copy(scratch, cast_mask(cctx->smt_cpumask));
+		bpf_for(i, 0, NR_CPUS) {
+			cpu = bpf_cpumask_first(cast_mask(scratch));
+			if (cpu >= nr_cpu_ids)
+				break;
+			bpf_cpumask_clear_cpu(cpu, mask);
+			bpf_cpumask_clear_cpu(cpu, scratch);
+		}
+	}
+
+	return true;
+}
+
+/*
+ * Return true if @p has a tag that can influence placement.
+ *
+ * Per-CPU and migration-disabled tasks have no placement choice, so tags
+ * are irrelevant for them.
+ */
+static inline bool has_tag_preference(const struct task_struct *p)
+{
+	return !is_pcpu_task(p) &&
+	       (is_compute_dense(p) || is_atomic_dense(p) ||
+		is_memory_dense(p));
+}
+
+/*
+ * Build the composed tag mask for @p in tctx->tag_cpumask.
+ *
+ * Returns true if at least one tag applied a constraint; false if there is
+ * no tag constraint, the intersection is empty, or the mask is missing.
+ */
+static bool build_tag_mask(const struct task_struct *p, struct task_ctx *tctx)
+{
+	struct bpf_cpumask *mask = tctx->tag_cpumask;
+	bool had = tctx->has_tag_mask;
+	bool now = false;
+	bool applied = false;
+
+	if (mask) {
+		bpf_cpumask_copy(mask, p->cpus_ptr);
+
+		if (is_compute_dense(p))
+			applied |= compute_dense_mask(p, mask);
+
+		if (is_atomic_dense(p))
+			applied |= atomic_dense_mask(p, mask);
+
+		if (is_memory_dense(p))
+			applied |= memory_dense_mask(p, mask);
+
+		if (applied) {
+			if (bpf_cpumask_empty(cast_mask(mask)))
+				__sync_fetch_and_add(&nr_tag_conflict, 1);
+			else
+				now = true;
+		}
+	}
+
+	if (now && !had)
+		__sync_fetch_and_add(&nr_tagged, 1);
+	else if (!now && had)
+		__sync_fetch_and_sub(&nr_tagged, 1);
+
+	tctx->has_tag_mask = now;
+	return now;
+}
+
+static void clear_tag_mask(struct task_ctx *tctx)
+{
+	if (tctx->has_tag_mask) {
+		tctx->has_tag_mask = false;
+		__sync_fetch_and_sub(&nr_tagged, 1);
+	}
+}
+
+/*
+ * Pick a CPU from the composed tag mask.  Prefer idle, then not-busy,
+ * then any anchor in the mask.  *is_idle is true only for the first case.
+ */
+static s32 pick_from_tag_mask(struct task_ctx *tctx, s32 prev_cpu,
+			      bool *is_idle)
+{
+	struct bpf_cpumask *mask = tctx->tag_cpumask;
+	struct bpf_cpumask *scratch;
+	struct cpu_ctx	   *cctx;
+	const struct cpumask *cmask;
+	int node;
+	s32 cpu, i;
+
+	*is_idle = false;
+
+	if (!mask || bpf_cpumask_empty(cast_mask(mask)))
+		return -1;
+
+	cmask = cast_mask(mask);
+
+	/* Prefer an idle CPU in the mask. */
+	node = __COMPAT_scx_bpf_cpu_node(prev_cpu);
+	cpu  = pick_idle_cpu_node(cmask, node, 0);
+	if (cpu >= 0) {
+		*is_idle = true;
+		return cpu;
+	}
+
+	/* No idle CPU: walk the set bits of the mask. */
+	cctx = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
+	scratch = cctx ? cctx->tag_scratch : NULL;
+	if (scratch) {
+		bpf_cpumask_copy(scratch, cmask);
+		bpf_for(i, 0, NR_CPUS) {
+			cpu = bpf_cpumask_first(cast_mask(scratch));
+			if (cpu >= nr_cpu_ids)
+				break;
+			if (!is_cpu_busy(cpu))
+				return cpu;
+			bpf_cpumask_clear_cpu(cpu, scratch);
+		}
+	}
+
+	/*
+	 * All candidates are busy: return a stable anchor so enqueue can
+	 * still use the target CPU / node.
+	 */
+	if (bpf_cpumask_test_cpu(prev_cpu, cmask))
+		return prev_cpu;
+
+	cpu = bpf_cpumask_any_distribute(cmask);
+	if (cpu >= 0 && cpu < nr_cpu_ids)
+		return cpu;
+
+	return -1;
+}
+
+/*
+ * Return the tag-preferred CPU for @p, or -1 if no tag provides one.
+ * The returned CPU may be busy; *is_idle reports whether it was idle.
+ */
+static s32 pick_preferred_cpu(struct task_struct *p, struct task_ctx *tctx,
+			      s32 prev_cpu, bool *is_idle)
+{
+	*is_idle = false;
+
+	if (!has_tag_preference(p))
+		return -1;
+
+	if (!build_tag_mask(p, tctx))
+		return -1;
+
+	return pick_from_tag_mask(tctx, prev_cpu, is_idle);
 }
 
 /*
@@ -1159,22 +1385,11 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	if (!primary)
 		return -EINVAL;
 
-	if (is_compute_dense(p)) {
-		cpu = pick_compute_dense_cpu(p, prev_cpu, is_idle);
-		if (cpu >= 0) {
-			if (cpu != prev_cpu)
-				dbg_msg("%s[%d] find cpu %d, prev_cpu %d",
-					p->comm, p->pid, cpu, prev_cpu);
+	if (has_tag_preference(p)) {
+		cpu = pick_preferred_cpu(p, tctx, prev_cpu, is_idle);
+		if (cpu >= 0)
 			return cpu;
-		}
 	}
-
-	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense)
-		dbg_msg("%s[%d] trying pick atomic_dense smt on try_direct_dispatch",
-			p->comm, p->pid);
-	cpu = pick_atomic_dense_smt(p, prev_cpu, is_idle, true);
-	if (cpu >= 0)
-		return cpu;
 
 	/*
 	 * Use the built-in idle CPU selection policy, if enabled.
@@ -1474,14 +1689,13 @@ s32 BPF_STRUCT_OPS(labeled_select_cpu, struct task_struct *p, s32 prev_cpu,
  *
  * Return true if a CPU has been kicked, false otherwise.
  */
-static bool kick_idle_cpu(const struct task_struct *p,
-			  const struct task_ctx *tctx, s32 prev_cpu,
+static bool kick_idle_cpu(const struct task_ctx *tctx, s32 target_cpu,
 			  bool idle_smt)
 {
 	const struct cpumask *mask;
 	u64		      flags = idle_smt ? SCX_PICK_IDLE_CORE : 0;
-	s32		      cpu   = scx_bpf_task_cpu(p);
-	int		      node  = __COMPAT_scx_bpf_cpu_node(cpu);
+	s32		      cpu;
+	int		      node  = __COMPAT_scx_bpf_cpu_node(target_cpu);
 
 	if (is_throttled())
 		return false;
@@ -1495,9 +1709,9 @@ static bool kick_idle_cpu(const struct task_struct *p,
 	/*
 	 * Try to reuse the same CPU if idle.
 	 */
-	if (!idle_smt || is_fully_idle(prev_cpu)) {
-		if (scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
-			scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
+	if (!idle_smt || is_fully_idle(target_cpu)) {
+		if (scx_bpf_test_and_clear_cpu_idle(target_cpu)) {
+			scx_bpf_kick_cpu(target_cpu, SCX_KICK_IDLE);
 			return true;
 		}
 	}
@@ -1636,6 +1850,14 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 		return false;
 
 	/*
+	 * Tagged tasks with a placement choice go through the unified
+	 * preferred-CPU decision in ops.enqueue().  Per-CPU /
+	 * migration-disabled tasks are excluded by has_tag_preference().
+	 */
+	if (has_tag_preference(p))
+		return false;
+
+	/*
 	 * If the CPU is not busy dispatch tasks in a round-robin fashion.
 	 */
 	if (direct_dispatch && !is_cpu_busy(cpu)) {
@@ -1667,22 +1889,6 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 		 * on a single one.
 		 */
 		return false;
-	}
-
-	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense)
-		dbg_msg("%s[%d] trying pick atomic_dense smt on try_direct_dispatch",
-			p->comm, p->pid);
-	/*
-	 * If the task is atomic_dense, we should try to directly dispatch it.
-	 */
-	cpu = pick_atomic_dense_smt(p, prev_cpu, &is_idle, false);
-	if (cpu >= 0) {
-		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
-				   task_slice(p, cpu), enq_flags);
-		__sync_fetch_and_add(&nr_direct_dispatches, 1);
-		dispatched = true;
-
-		goto out_kick;
 	}
 
 	/*
@@ -1730,7 +1936,6 @@ void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 	const struct cpumask *idle_cpumask;
 	struct task_ctx	     *tctx;
 	s32		      prev_cpu = scx_bpf_task_cpu(p);
-	int		      node     = __COMPAT_scx_bpf_cpu_node(prev_cpu);
 
 	/*
 	 * Dispatch regular tasks to the shared DSQ.
@@ -1754,92 +1959,64 @@ void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 		return;
 
 	/*
-	 * Find a core for atomic_dense task which has a atomic_dense
-	 * sibling core.
+	 * Resolve the tag-preferred CPU, then apply the same cpu/node policy
+	 * to every task: direct dispatch if idle, per-CPU DSQ if not
+	 * saturated, per-node DSQ otherwise.
 	 */
-	bool is_idle;
-	s32  cpu = pick_atomic_dense_smt(p, prev_cpu, &is_idle, false);
-	if (cpu >= 0) {
-		scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(cpu), task_slice(p, cpu),
+	bool is_idle	 = false;
+	s32  target_cpu	 = prev_cpu;
+	int  target_node;
+
+	if (has_tag_preference(p)) {
+		s32 preferred = pick_preferred_cpu(p, tctx, prev_cpu, &is_idle);
+
+		if (preferred >= 0)
+			target_cpu = preferred;
+	} else {
+		clear_tag_mask(tctx);
+	}
+	target_node = __COMPAT_scx_bpf_cpu_node(target_cpu);
+
+	if (is_idle && can_direct_dispatch(target_cpu)) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | target_cpu,
+				   task_slice(p, target_cpu), enq_flags);
+		__sync_fetch_and_add(&nr_direct_dispatches, 1);
+		return;
+	}
+
+	if (!scx_bpf_task_running(p) && can_enqueue_to_cpu(p, target_cpu)) {
+		scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(target_cpu),
+					 task_slice(p, target_cpu),
 					 p->scx.dsq_vtime, enq_flags);
 		__sync_fetch_and_add(&nr_shared_dispatches, 1);
-		if (is_idle)
-			scx_bpf_kick_cpu(cpu, 0);
-
+		scx_bpf_kick_cpu(target_cpu, SCX_KICK_IDLE);
 		return;
 	}
 
 	/*
-	 * Dispatch compute_dense tasks to their statically partitioned
-	 * SMT halves. When idle, dispatch directly to per-CPU DSQ.
-	 * When oversubscribed, dispatch to type-specific DSQ so only
-	 * CPUs in the correct cpumask will pull the task.
+	 * No usable per-CPU target: fall back to the per-node DSQ near the
+	 * target CPU.
 	 */
-	if (is_compute_dense(p)) {
-		cpu = pick_compute_dense_cpu(p, prev_cpu, &is_idle);
-		if (cpu >= 0) {
-			if (cpu != prev_cpu)
-				dbg_msg("%s[%d] find cpu %d, prev_cpu %d",
-					p->comm, p->pid, cpu, prev_cpu);
-			if (is_idle) {
-				scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(cpu),
-							 task_slice(p, cpu),
-							 p->scx.dsq_vtime,
-							 enq_flags);
-				scx_bpf_kick_cpu(cpu, 0);
-			} else {
-				u8  hint   = get_compute_dense_mask(p);
-				u64 dsq_id = (hint & SCHED_COMPUTE_INT) ?
-						     int_dense_to_dsq(node) :
-						     simd_dense_to_dsq(node);
-				scx_bpf_dsq_insert_vtime(p, dsq_id,
-							 task_slice(p, cpu),
-							 p->scx.dsq_vtime,
-							 enq_flags);
-			}
-			__sync_fetch_and_add(&nr_shared_dispatches, 1);
-			return;
-		}
-	}
-
-	/*
-	 * Try to keep awakened tasks on the same CPU using the per-CPU DSQ
-	 * and use the per-node DSQ if the CPU is getting saturated, so
-	 * that tasks can attempt to migrate somewhere else.
-	 */
-	if (!scx_bpf_task_running(p) && can_enqueue_to_cpu(p, prev_cpu)) {
-		scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(prev_cpu),
-					 task_slice(p, prev_cpu),
-					 p->scx.dsq_vtime, enq_flags);
-		__sync_fetch_and_add(&nr_shared_dispatches, 1);
-		scx_bpf_kick_cpu(prev_cpu, SCX_KICK_IDLE);
-
-		return;
-	}
-	scx_bpf_dsq_insert_vtime(p, node_to_dsq(node), task_slice(p, prev_cpu),
+	scx_bpf_dsq_insert_vtime(p, node_to_dsq(target_node),
+				 task_slice(p, target_cpu),
 				 p->scx.dsq_vtime, enq_flags);
 	__sync_fetch_and_add(&nr_shared_dispatches, 1);
 
 	/*
-	 * Refresh the task domain if it was migrated to a different CPU,
-	 * without going through ops.select_cpu().
-	 *
-	 * This ensures the proactive wakeup (see below) will target a CPU
-	 * near the one the task was most recently running on.
+	 * Refresh the task domain around the target CPU, so the proactive
+	 * wakeup below stays in the same node/LLC as the placement target.
 	 */
-	if (tctx->recent_used_cpu != prev_cpu)
-		task_update_domain(p, tctx, prev_cpu, p->cpus_ptr);
+	if (tctx->recent_used_cpu != target_cpu)
+		task_update_domain(p, tctx, target_cpu, p->cpus_ptr);
 
 	/*
-	 * If there are idle CPUs in the system try to proactively wake up
-	 * one, so that it can immediately execute the task in case its
-	 * current CPU is busy (always prioritizing full-idle SMT cores
-	 * first, if present).
+	 * If there are idle CPUs in the target node, proactively wake one
+	 * so it can immediately execute the task if the target CPU is busy.
 	 */
-	idle_cpumask = get_idle_cpumask_node(node);
+	idle_cpumask = get_idle_cpumask_node(target_node);
 	if (!bpf_cpumask_empty(idle_cpumask))
-		if (!kick_idle_cpu(p, tctx, prev_cpu, true))
-			kick_idle_cpu(p, tctx, prev_cpu, false);
+		if (!kick_idle_cpu(tctx, target_cpu, true))
+			kick_idle_cpu(tctx, target_cpu, false);
 	scx_bpf_put_cpumask(idle_cpumask);
 }
 
@@ -1905,6 +2082,81 @@ static bool keep_running(const struct task_struct *p, s32 cpu)
 	return ret;
 }
 
+/*
+ * Look for a task in the per-node DSQ whose tag mask includes @cpu.
+ *
+ * The scan is bounded to avoid walking an arbitrarily long node DSQ; if no
+ * match is found, the caller falls back to the normal move_to_local().
+ */
+static bool dispatch_tagged_task(s32 cpu, int node)
+{
+	struct task_struct *p;
+	u64 dsq_id = node_to_dsq(node);
+	u32 scanned = 0;
+	bool moved = false, tagged = false;
+
+	if (!nr_tagged)
+		return false;
+
+	if (!scx_bpf_dsq_nr_queued(dsq_id))
+		return false;
+
+	bpf_rcu_read_lock();
+	bpf_for_each(scx_dsq, p, dsq_id, 0) {
+		struct task_struct *task;
+		struct task_ctx *tctx;
+		s32 pid = p->pid;
+
+		if (scanned >= TAG_SCAN_MAX) {
+			__sync_fetch_and_add(&nr_tag_scan_exceeded, 1);
+			break;
+		}
+		scanned++;
+
+		/*
+		 * Re-acquire the task: the verifier doesn't trust the DSQ
+		 * iterator pointer for task storage access.
+		 */
+		task = bpf_task_from_pid(pid);
+		if (!task)
+			break;
+
+		if (!bpf_cpumask_test_cpu(cpu, task->cpus_ptr)) {
+			bpf_task_release(task);
+			continue;
+		}
+
+		tctx = try_lookup_task_ctx(task);
+		if (!tctx ||
+		    (tctx->has_tag_mask &&
+		     !bpf_cpumask_test_cpu(cpu, cast_mask(tctx->tag_cpumask)))) {
+			bpf_task_release(task);
+			continue;
+		}
+
+		if (scx_bpf_dsq_move(BPF_FOR_EACH_ITER, task,
+				     SCX_DSQ_LOCAL_ON | cpu, 0)) {
+			moved  = true;
+			tagged = tctx->has_tag_mask;
+		}
+		bpf_task_release(task);
+		break;
+	}
+	bpf_rcu_read_unlock();
+
+	if (scanned)
+		__sync_fetch_and_add(&nr_tag_scan_len, scanned);
+
+	if (moved) {
+		if (tagged)
+			__sync_fetch_and_add(&nr_tag_ideal_hits, 1);
+		return true;
+	}
+
+	__sync_fetch_and_add(&nr_tag_fallbacks, 1);
+	return false;
+}
+
 void BPF_STRUCT_OPS(labeled_dispatch, s32 cpu, struct task_struct *prev)
 {
 	int node = __COMPAT_scx_bpf_cpu_node(cpu);
@@ -1922,45 +2174,12 @@ void BPF_STRUCT_OPS(labeled_dispatch, s32 cpu, struct task_struct *prev)
 		return;
 
 	/*
-	 * Try to consume compute-dense tasks from the type-specific DSQ.
-	 * Only pull tasks if this CPU belongs to the matching cpumask,
-	 * ensuring INT tasks run on INT CPUs and FP/SIMD tasks run on
-	 * SIMD CPUs for optimal SMT resource utilization.
+	 * Prefer a task whose tag mask includes this CPU; otherwise consume
+	 * the per-node DSQ normally.
 	 */
-	if (int_dense_cpumask &&
-	    bpf_cpumask_test_cpu(cpu, cast_mask(int_dense_cpumask))) {
-		struct task_struct *int_dense_t =
-			scx_bpf_dsq_peek(int_dense_to_dsq(node));
-		struct task_struct *global_t =
-			scx_bpf_dsq_peek(node_to_dsq(node));
-		if (!int_dense_t ||
-		    !bpf_cpumask_test_cpu(cpu, int_dense_t->cpus_ptr)) {
-			goto fallback;
-		}
-		if (!global_t ||
-		    int_dense_t->scx.dsq_vtime < global_t->scx.dsq_vtime)
-			if (scx_bpf_dsq_move_to_local(int_dense_to_dsq(node)))
-				return;
-	} else if (simd_dense_cpumask &&
-		   bpf_cpumask_test_cpu(cpu, cast_mask(simd_dense_cpumask))) {
-		struct task_struct *simd_dense_t =
-			scx_bpf_dsq_peek(simd_dense_to_dsq(node));
-		struct task_struct *global_t =
-			scx_bpf_dsq_peek(node_to_dsq(node));
-		if (!simd_dense_t ||
-		    !bpf_cpumask_test_cpu(cpu, simd_dense_t->cpus_ptr)) {
-			goto fallback;
-		}
-		if (!global_t ||
-		    simd_dense_t->scx.dsq_vtime < global_t->scx.dsq_vtime)
-			if (scx_bpf_dsq_move_to_local(simd_dense_to_dsq(node)))
-				return;
-	}
+	if (dispatch_tagged_task(cpu, node))
+		return;
 
-fallback:
-	/*
-	 * Try to consume a task from the per-node DSQ.
-	 */
 	if (scx_bpf_dsq_move_to_local(node_to_dsq(node)))
 		return;
 
@@ -2171,8 +2390,8 @@ void BPF_STRUCT_OPS(labeled_runnable, struct task_struct *p, u64 enq_flags)
 		dbg_msg("%s[%d] runnable, magic = 0x%x", p->comm, p->pid,
 			magic);
 	}
-	if (p->sched_hint_kaddr && p->sched_hint_kaddr->atomic_dense) {
-		u64 magic = p->sched_hint_kaddr->atomic_magic;
+	if (is_atomic_dense(p)) {
+		u64 magic = get_atomic_dense_magic(p);
 
 		if (tctx->atomic_magic && tctx->atomic_magic != magic) {
 			atomic_hint_release(tctx->atomic_magic);
@@ -2191,6 +2410,36 @@ void BPF_STRUCT_OPS(labeled_runnable, struct task_struct *p, u64 enq_flags)
 		tctx->atomic_magic = 0;
 	}
 
+	/*
+	 * Track the memory key held by the task.  A new key can only be
+	 * sampled from the hint here, but release always uses the key saved
+	 * in tctx (quiescent must not recompute it).
+	 */
+	{
+		struct memory_key key;
+
+		if (memory_key_from_hint(p, &key)) {
+			/*
+			 * An equal key keeps its anchor to avoid churning the
+			 * leader on every wakeup; a changed key must release
+			 * the old registration first.
+			 */
+			if (tctx->memory_key.magic &&
+			    (tctx->memory_key.mm != key.mm ||
+			     tctx->memory_key.magic != key.magic))
+				memory_hint_release(tctx);
+			if (!tctx->memory_key.magic) {
+				s32 cpu = scx_bpf_task_cpu(p);
+
+				if (cpu >= 0)
+					memory_hint_register(tctx, &key,
+							    (u32)cpu);
+			}
+		} else if (tctx->memory_key.magic) {
+			memory_hint_release(tctx);
+		}
+	}
+
 	tctx->exec_runtime = 0;
 	tctx->waker_pid	   = current->pid;
 }
@@ -2205,10 +2454,20 @@ void BPF_STRUCT_OPS(labeled_quiescent, struct task_struct *p, u64 deq_flags)
 	if (!tctx)
 		return;
 
+	clear_tag_mask(tctx);
+
 	if (tctx->atomic_magic) {
 		atomic_hint_release(tctx->atomic_magic);
 		tctx->atomic_magic = 0;
 	}
+
+	/*
+	 * Release the exact key registered at runnable time.  On the exit
+	 * path this is the only correct source: sched_hint_exit_task() has
+	 * already cleared p->sched_hint_kaddr before the final dequeue.
+	 */
+	if (tctx->memory_key.magic)
+		memory_hint_release(tctx);
 
 	/*
 	 * Update voluntary context switch rate only on task sleep events.
@@ -2316,6 +2575,12 @@ s32 BPF_STRUCT_OPS(labeled_init_task, struct task_struct *p,
 	 * Create task's L3 cache cpumask.
 	 */
 	err = init_cpumask(&tctx->l3_cpumask);
+	if (err)
+		return err;
+	/*
+	 * Create task's composed tag mask.
+	 */
+	err = init_cpumask(&tctx->tag_cpumask);
 	if (err)
 		return err;
 
@@ -2683,9 +2948,23 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(labeled_init)
 	/* Create per-CPU DSQs */
 	bpf_for(cpu, 0, nr_cpu_ids)
 	{
+		struct cpu_ctx *cctx;
+
 		err = scx_bpf_create_dsq(cpu, __COMPAT_scx_bpf_cpu_node(cpu));
 		if (err) {
 			scx_bpf_error("failed to create DSQ %d: %d", cpu, err);
+			return err;
+		}
+
+		cctx = try_lookup_cpu_ctx(cpu);
+		if (!cctx) {
+			scx_bpf_error("failed to lookup cpu_ctx %d", cpu);
+			return -ENOENT;
+		}
+		err = init_cpumask(&cctx->tag_scratch);
+		if (err) {
+			scx_bpf_error("failed to init tag scratch on CPU %d: %d",
+				      cpu, err);
 			return err;
 		}
 	}
@@ -2696,23 +2975,6 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(labeled_init)
 		err = scx_bpf_create_dsq(node_to_dsq(node), node);
 		if (err) {
 			scx_bpf_error("failed to create DSQ %d: %d", node, err);
-			return err;
-		}
-	}
-
-	/* Create per-node compute-dense DSQs */
-	bpf_for(node, 0, __COMPAT_scx_bpf_nr_node_ids())
-	{
-		err = scx_bpf_create_dsq(int_dense_to_dsq(node), node);
-		if (err) {
-			scx_bpf_error("failed to create int_dense DSQ %d: %d",
-				      node, err);
-			return err;
-		}
-		err = scx_bpf_create_dsq(simd_dense_to_dsq(node), node);
-		if (err) {
-			scx_bpf_error("failed to create simd_dense DSQ %d: %d",
-				      node, err);
 			return err;
 		}
 	}
