@@ -22,6 +22,16 @@
 #endif
 
 enum {
+	AAFS_LOADDATA_ABI = 0,
+	AAFS_LOADDATA_REVISION = 1,
+	AAFS_LOADDATA_HASH = 2,
+	AAFS_LOADDATA_DATA = 3,
+	AAFS_LOADDATA_COMPRESSED_SIZE = 4,
+	AAFS_LOADDATA_DIR = 5,
+	AAFS_LOADDATA_NDENTS = 6,
+};
+
+enum {
 	ACOMP_WALK_SLEEP = 1,
 	ACOMP_WALK_SRC_LINEAR = 2,
 	ACOMP_WALK_DST_LINEAR = 4,
@@ -965,8 +975,7 @@ enum {
 	AX25_VALUES_N2 = 10,
 	AX25_VALUES_PACLEN = 11,
 	AX25_VALUES_PROTOCOL = 12,
-	AX25_VALUES_DS_TIMEOUT = 13,
-	AX25_MAX_VALUES = 14,
+	AX25_MAX_VALUES = 13,
 };
 
 enum {
@@ -10739,6 +10748,11 @@ typedef enum {
 } cpuset_flagbits_t;
 
 typedef enum {
+	noDictIssue = 0,
+	dictSmall = 1,
+} dictIssue_directive;
+
+typedef enum {
 	noDict = 0,
 	withPrefix64k = 1,
 	usingExtDict = 2,
@@ -10814,6 +10828,11 @@ typedef enum {
 } isolate_migrate_t;
 
 typedef enum {
+	noLimit = 0,
+	limitedOutput = 1,
+} limitedOutput_directive;
+
+typedef enum {
 	MAP_CHG_REUSE = 0,
 	MAP_CHG_NEEDED = 1,
 	MAP_CHG_ENFORCED = 2,
@@ -10886,6 +10905,12 @@ typedef enum {
 	not_streaming = 0,
 	is_streaming = 1,
 } streaming_operation;
+
+typedef enum {
+	byPtr = 0,
+	byU32 = 1,
+	byU16 = 2,
+} tableType_t;
 
 typedef ZSTD_ErrorCode zstd_error_code;
 
@@ -12427,6 +12452,11 @@ enum amd_pstate_mode {
 	AMD_PSTATE_ACTIVE = 3,
 	AMD_PSTATE_GUIDED = 4,
 	AMD_PSTATE_MAX = 5,
+};
+
+enum amd_x3d_mode_type {
+	MODE_INDEX_FREQ = 0,
+	MODE_INDEX_CACHE = 1,
 };
 
 enum aper_size_type {
@@ -26712,22 +26742,44 @@ enum scan_result {
 	SCAN_PAGE_DIRTY_OR_WRITEBACK = 30,
 };
 
+enum sched_hint_atomic_dense {
+	SCHED_ATOMIC_NONE = 0,
+	SCHED_ATOMIC_DENSE = 1,
+	SCHED_ATOMIC_GLOBAL = 2,
+};
+
 enum sched_hint_compute_dense {
 	SCHED_COMPUTE_NONE = 0,
 	SCHED_COMPUTE_INT = 1,
 	SCHED_COMPUTE_FLOAT = 2,
 	SCHED_COMPUTE_SIMD = 4,
+	SCHED_COMPUTE_CTRL = 8,
+};
+
+enum sched_hint_dep_role {
+	SCHED_DEP_NONE = 0,
+	SCHED_DEP_PRODUCER = 1,
+	SCHED_DEP_CONSUMER = 2,
+	SCHED_DEP_BOTH = 3,
+	SCHED_DEP_GLOBAL = 4,
 };
 
 enum sched_hint_memory_dense {
 	SCHED_MEMORY_NONE = 0,
-	SCHED_MEMORY_STREAM = 1,
-	SCHED_MEMORY_RANDOM = 2,
+	SCHED_MEMORY_READ_MOSTLY = 1,
+	SCHED_MEMORY_WRITE_HEAVY = 2,
+	SCHED_MEMORY_GLOBAL = 4,
 };
 
 enum sched_hint_metadata {
-	SCHED_HINT_MAGIC = 1397246286,
+	SCHED_HINT_MAGIC = 1212763732,
 	SCHED_HINT_VERSION = 1,
+};
+
+enum sched_hint_unshared {
+	SCHED_UNSHARED_NONE = 0,
+	SCHED_UNSHARED_HELD = 1,
+	SCHED_UNSHARED_GLOBAL = 2,
 };
 
 enum sched_tunable_scaling {
@@ -32389,7 +32441,7 @@ typedef struct {
 } sortedSymbol_t;
 
 typedef struct {
-	U32 rankVal[156];
+	U32 rankVal[12][13];
 	U32 rankStats[13];
 	U32 rankStart0[15];
 	sortedSymbol_t sortedSymbol[256];
@@ -32453,6 +32505,20 @@ typedef union {
 	long long unsigned int table[4];
 	LZ4_streamDecode_t_internal internal_donotuse;
 } LZ4_streamDecode_t;
+
+typedef struct {
+	uint32_t hashTable[4096];
+	uint32_t currentOffset;
+	uint32_t initCheck;
+	const uint8_t *dictionary;
+	uint8_t *bufferStart;
+	uint32_t dictSize;
+} LZ4_stream_t_internal;
+
+typedef union {
+	long long unsigned int table[2052];
+	LZ4_stream_t_internal internal_donotuse;
+} LZ4_stream_t;
 
 struct list_head {
 	struct list_head *next;
@@ -32859,28 +32925,6 @@ typedef struct {
 } atomic64_t;
 
 typedef atomic64_t atomic_long_t;
-
-typedef struct {
-	char ax25_call[7];
-} ax25_address;
-
-struct hlist_node {
-	struct hlist_node *next;
-	struct hlist_node **pprev;
-};
-
-struct timer_list {
-	struct hlist_node entry;
-	long unsigned int expires;
-	void (*function)(struct timer_list *);
-	u32 flags;
-};
-
-typedef struct {
-	char slave;
-	struct timer_list slave_timer;
-	short unsigned int slave_timeout;
-} ax25_dama_info;
 
 typedef struct {
 	__be64 a;
@@ -33981,6 +34025,11 @@ struct IO_APIC_route_entry {
 			u64 w2: 32;
 		};
 	};
+};
+
+struct hlist_node {
+	struct hlist_node *next;
+	struct hlist_node **pprev;
 };
 
 struct sk_buff;
@@ -35655,6 +35704,13 @@ struct strp_msg {
 struct _strp_msg {
 	struct strp_msg strp;
 	int accum_len;
+};
+
+struct timer_list {
+	struct hlist_node entry;
+	long unsigned int expires;
+	void (*function)(struct timer_list *);
+	u32 flags;
 };
 
 struct delayed_work {
@@ -40648,7 +40704,6 @@ struct address_space {
 	struct rw_semaphore invalidate_lock;
 	gfp_t gfp_mask;
 	atomic_t i_mmap_writable;
-	atomic_t nr_thps;
 	struct rb_root_cached i_mmap;
 	long unsigned int nrpages;
 	long unsigned int writeback_index;
@@ -41772,7 +41827,7 @@ struct amd_iommu {
 	struct iommu_device iommu;
 	u32 stored_addr_lo;
 	u32 stored_addr_hi;
-	u32 stored_l1[108];
+	u32 stored_l1[6][18];
 	u32 stored_l2[131];
 	u8 max_banks;
 	u8 max_counters;
@@ -42013,6 +42068,13 @@ struct amd_wbrf_ranges_out {
 	u32 num_of_ranges;
 	struct freq_band_range band_list[11];
 } __attribute__((packed));
+
+struct amd_x3d_dev {
+	struct device *dev;
+	acpi_handle ahandle;
+	struct mutex lock;
+	enum amd_x3d_mode_type curr_mode;
+};
 
 struct amdv1pt_write_attrs {
 	u64 descriptor_bits;
@@ -43652,7 +43714,7 @@ struct ata_eh_info {
 struct ata_eh_context {
 	struct ata_eh_info i;
 	int tries[2];
-	int cmd_timeout_idx[16];
+	int cmd_timeout_idx[2][8];
 	unsigned int classes[2];
 	unsigned int did_probe_mask;
 	unsigned int unloaded_mask;
@@ -44141,7 +44203,7 @@ struct audit_aux_data_pids {
 	kuid_t target_uid[16];
 	unsigned int target_sessionid[16];
 	struct lsm_prop target_ref[16];
-	char target_comm[256];
+	char target_comm[16][16];
 	int pid_count;
 };
 
@@ -44893,21 +44955,6 @@ struct avtab_node {
 	struct avtab_node *next;
 };
 
-struct ctl_table_header;
-
-struct ax25_dev {
-	struct list_head list;
-	struct net_device *dev;
-	netdevice_tracker dev_tracker;
-	struct net_device *forward;
-	struct ctl_table_header *sysheader;
-	int values[14];
-	ax25_dama_info dama;
-	refcount_t refcount;
-	bool device_up;
-	struct callback_head rcu;
-};
-
 struct regmap_irq_chip_data;
 
 struct mfd_cell;
@@ -45551,7 +45598,7 @@ struct bfq_data {
 	spinlock_t lock;
 	struct bfq_io_cq *bio_bic;
 	struct bfq_queue *bio_bfqq;
-	unsigned int async_depths[4];
+	unsigned int async_depths[2][2];
 	unsigned int num_actuators;
 	sector_t sector[8];
 	sector_t nr_sectors[8];
@@ -45599,7 +45646,7 @@ struct bfq_group {
 	struct bfq_entity entity;
 	struct bfq_sched_data sched_data;
 	struct bfq_data *bfqd;
-	struct bfq_queue *async_bfqq[128];
+	struct bfq_queue *async_bfqq[2][8][8];
 	struct bfq_queue *async_idle_bfqq[8];
 	struct bfq_entity *my_entity;
 	int active_entities;
@@ -45661,7 +45708,7 @@ struct bfq_iocq_bfqq_data {
 
 struct bfq_io_cq {
 	struct io_cq icq;
-	struct bfq_queue *bfqq[16];
+	struct bfq_queue *bfqq[2][8];
 	int ioprio;
 	uint64_t blkcg_serial_nr;
 	struct bfq_iocq_bfqq_data bfqq_data[8];
@@ -48528,6 +48575,8 @@ struct bpf_sysctl {
 	__u32 write;
 	__u32 file_pos;
 };
+
+struct ctl_table_header;
 
 struct ctl_table;
 
@@ -73889,7 +73938,7 @@ struct dw_pci_controller {
 
 struct pci_eq_presets {
 	u16 eq_presets_8gts[16];
-	u8 eq_presets_Ngts[48];
+	u8 eq_presets_Ngts[3][16];
 };
 
 struct dw_pcie_host_ops;
@@ -87902,8 +87951,8 @@ struct hugetlb_cgroup {
 	long: 64;
 	struct page_counter hugepage[2];
 	struct page_counter rsvd_hugepage[2];
-	atomic_long_t events[2];
-	atomic_long_t events_local[2];
+	atomic_long_t events[2][1];
+	atomic_long_t events_local[2][1];
 	struct cgroup_file events_file[2];
 	struct cgroup_file events_local_file[2];
 	struct hugetlb_cgroup_per_node *nodeinfo[0];
@@ -100332,7 +100381,7 @@ struct kvm {
 	struct mutex slots_arch_lock;
 	struct mm_struct *mm;
 	long unsigned int nr_memslot_pages;
-	struct kvm_memslots __memslots[4];
+	struct kvm_memslots __memslots[2][2];
 	struct kvm_memslots *memslots[2];
 	struct xarray vcpu_array;
 	atomic_t nr_memslots_dirty_logging;
@@ -100395,7 +100444,7 @@ struct kvm_apic_map {
 	u32 max_apic_id;
 	union {
 		struct kvm_lapic *xapic_flat_map[8];
-		struct kvm_lapic *xapic_cluster_map[64];
+		struct kvm_lapic *xapic_cluster_map[16][4];
 	};
 	struct kvm_lapic *phys_map[0];
 };
@@ -100570,7 +100619,7 @@ struct kvm_io_bus {
 };
 
 struct kvm_irq_routing_table {
-	int chip[72];
+	int chip[3][24];
 	u32 nr_rt_entries;
 	struct hlist_head map[0];
 };
@@ -100615,7 +100664,7 @@ struct kvm_mmu_root_info {
 };
 
 struct rsvd_bits_validate {
-	u64 rsvd_bits_mask[10];
+	u64 rsvd_bits_mask[2][5];
 	u64 bad_mt_xwr;
 };
 
@@ -101689,7 +101738,7 @@ struct kvm_x86_pmu_event_filter {
 };
 
 struct kyber_cpu_latency {
-	atomic_t buckets[48];
+	atomic_t buckets[3][2][8];
 };
 
 struct kyber_ctx_queue {
@@ -101727,7 +101776,7 @@ struct kyber_queue_data {
 	struct sbitmap_queue domain_tokens[4];
 	struct kyber_cpu_latency *cpu_latency;
 	struct timer_list timer;
-	unsigned int latency_buckets[48];
+	unsigned int latency_buckets[3][2][8];
 	long unsigned int latency_timeout[3];
 	int domain_p99[3];
 	u64 latency_targets[3];
@@ -103007,13 +103056,13 @@ struct lru_gen_folio {
 	long unsigned int max_seq;
 	long unsigned int min_seq[2];
 	long unsigned int timestamps[4];
-	struct list_head folios[40];
-	long int nr_pages[40];
-	long unsigned int avg_refaulted[8];
-	long unsigned int avg_total[8];
-	long unsigned int protected[8];
-	atomic_long_t evicted[8];
-	atomic_long_t refaulted[8];
+	struct list_head folios[4][2][5];
+	long int nr_pages[4][2][5];
+	long unsigned int avg_refaulted[2][4];
+	long unsigned int avg_total[2][4];
+	long unsigned int protected[1][2][4];
+	atomic_long_t evicted[1][2][4];
+	atomic_long_t refaulted[1][2][4];
 	bool enabled;
 	u8 gen;
 	u8 seg;
@@ -103023,7 +103072,7 @@ struct lru_gen_folio {
 struct lru_gen_memcg {
 	long unsigned int seq;
 	long unsigned int nr_memcgs[3];
-	struct hlist_nulls_head fifo[24];
+	struct hlist_nulls_head fifo[3][8];
 	spinlock_t lock;
 };
 
@@ -103037,7 +103086,7 @@ struct lru_gen_mm_state {
 	struct list_head *head;
 	struct list_head *tail;
 	long unsigned int *filters[2];
-	long unsigned int stats[4];
+	long unsigned int stats[1][4];
 };
 
 struct lruvec;
@@ -103046,7 +103095,7 @@ struct lru_gen_mm_walk {
 	struct lruvec *lruvec;
 	long unsigned int seq;
 	long unsigned int next_addr;
-	int nr_pages[40];
+	int nr_pages[4][2][5];
 	int mm_stats[4];
 	int batched;
 	int swappiness;
@@ -103704,8 +103753,8 @@ struct lzma2_dec {
 struct lzma_len_dec {
 	uint16_t choice;
 	uint16_t choice2;
-	uint16_t low[128];
-	uint16_t mid[128];
+	uint16_t low[16][8];
+	uint16_t mid[16][8];
 	uint16_t high[256];
 };
 
@@ -103719,18 +103768,18 @@ struct lzma_dec {
 	uint32_t lc;
 	uint32_t literal_pos_mask;
 	uint32_t pos_mask;
-	uint16_t is_match[192];
+	uint16_t is_match[12][16];
 	uint16_t is_rep[12];
 	uint16_t is_rep0[12];
 	uint16_t is_rep1[12];
 	uint16_t is_rep2[12];
-	uint16_t is_rep0_long[192];
-	uint16_t dist_slot[256];
+	uint16_t is_rep0_long[12][16];
+	uint16_t dist_slot[4][64];
 	uint16_t dist_special[114];
 	uint16_t dist_align[16];
 	struct lzma_len_dec match_len_dec;
 	struct lzma_len_dec rep_len_dec;
-	uint16_t literal[12288];
+	uint16_t literal[16][768];
 };
 
 struct lzma_header {
@@ -105012,7 +105061,7 @@ struct mem_cgroup_per_node {
 	long: 64;
 	long: 64;
 	struct cacheline_padding _pad2_;
-	long unsigned int lru_zone_size[25];
+	long unsigned int lru_zone_size[5][5];
 	struct mem_cgroup_reclaim_iter iter;
 	long: 64;
 	long: 64;
@@ -105956,6 +106005,8 @@ struct uprobes_state {
 
 struct mmu_notifier_subscriptions;
 
+struct sched_hint_area;
+
 struct mm_struct {
 	struct {
 		struct {
@@ -106050,8 +106101,8 @@ struct mm_struct {
 			struct mem_cgroup *memcg;
 		} lru_gen;
 		mm_id_t mm_id;
-		long unsigned int sched_hint_offset;
-		bool has_sched_hint;
+		struct sched_hint_area *sched_hint_area;
+		long: 64;
 		long: 64;
 		long: 64;
 		long: 64;
@@ -107968,7 +108019,7 @@ struct mt6397_chip {
 };
 
 struct mthp_stat {
-	long unsigned int stats[170];
+	long unsigned int stats[10][17];
 };
 
 struct mtrr_cleanup_result {
@@ -108737,7 +108788,7 @@ struct ncsi_rsp_gmcma_pkt {
 	struct ncsi_rsp_pkt_hdr rsp;
 	unsigned char address_count;
 	unsigned char reserved[3];
-	unsigned char addresses[0];
+	unsigned char addresses[0][6];
 };
 
 struct ncsi_rsp_gnpts_pkt {
@@ -110430,8 +110481,6 @@ struct net_device {
 	struct vlan_info *vlan_info;
 	struct dsa_port *dsa_ptr;
 	struct tipc_bearer *tipc_ptr;
-	void *atalk_ptr;
-	struct ax25_dev *ax25_ptr;
 	struct wireless_dev *ieee80211_ptr;
 	struct wpan_dev *ieee802154_ptr;
 	struct mpls_dev *mpls_ptr;
@@ -110521,6 +110570,8 @@ struct net_device {
 	struct net_shaper_hierarchy *net_shaper_hierarchy;
 	struct hlist_head neighbours[2];
 	struct hwtstamp_provider *hwprov;
+	long: 64;
+	long: 64;
 	long: 64;
 	u8 priv[0];
 };
@@ -114533,7 +114584,7 @@ struct p4_event_bind {
 	unsigned int escr_msr[2];
 	unsigned int escr_emask;
 	unsigned int shared;
-	signed char cntr[6];
+	signed char cntr[2][3];
 };
 
 struct p4_pebs_bind {
@@ -115391,48 +115442,6 @@ struct pbe {
 	void *address;
 	void *orig_address;
 	struct pbe *next;
-};
-
-struct pcap_adc_request {
-	u8 bank;
-	u8 ch[2];
-	u32 flags;
-	void (*callback)(void *, u16 *);
-	void *data;
-};
-
-struct spi_device;
-
-struct pcap_chip {
-	struct spi_device *spi;
-	u32 buf;
-	spinlock_t io_lock;
-	unsigned int irq_base;
-	u32 msr;
-	struct work_struct isr_work;
-	struct work_struct msr_work;
-	struct workqueue_struct *workqueue;
-	struct pcap_adc_request *adc_queue[8];
-	u8 adc_head;
-	u8 adc_tail;
-	spinlock_t adc_lock;
-};
-
-struct pcap_subdev;
-
-struct pcap_platform_data {
-	unsigned int irq_base;
-	unsigned int config;
-	int gpio;
-	void (*init)(void *);
-	int num_subdevs;
-	struct pcap_subdev *subdevs;
-};
-
-struct pcap_subdev {
-	int id;
-	const char *name;
-	void *platform_data;
 };
 
 struct pcc_mbox_chan {
@@ -121014,8 +121023,8 @@ struct psi_group {
 	struct delayed_work avgs_work;
 	struct list_head avg_triggers;
 	u32 avg_nr_triggers[7];
-	u64 total[14];
-	long unsigned int avg[21];
+	u64 total[2][7];
+	long unsigned int avg[7][3];
 	struct task_struct *rtpoll_task;
 	struct timer_list rtpoll_timer;
 	wait_queue_head_t rtpoll_wait;
@@ -121036,7 +121045,7 @@ struct psi_group_cpu {
 	u32 state_mask;
 	u32 times[8];
 	u64 state_start;
-	u32 times_prev[16];
+	u32 times_prev[2][8];
 };
 
 struct psi_window {
@@ -123325,6 +123334,8 @@ struct regmap_async {
 	struct regmap *map;
 	void *work_buf;
 };
+
+struct spi_device;
 
 struct spi_offload;
 
@@ -125799,12 +125810,27 @@ struct rseq_ids {
 	};
 };
 
+union rseq_slice_state {
+	u16 state;
+	struct {
+		u8 enabled;
+		u8 granted;
+	};
+};
+
+struct rseq_slice {
+	union rseq_slice_state state;
+	u64 expires;
+	u8 yielded;
+};
+
 struct rseq_data {
 	struct rseq *usrptr;
 	u32 len;
 	u32 sig;
 	struct rseq_event event;
 	struct rseq_ids ids;
+	struct rseq_slice slice;
 };
 
 struct rss_nl_dump_ctx {
@@ -126404,10 +126430,6 @@ struct rx_queue_attribute {
 	ssize_t (*store)(struct netdev_rx_queue *, const char *, size_t);
 };
 
-struct s {
-	__be32 conv;
-};
-
 struct s3_save {
 	u32 command;
 	u32 dev_nt;
@@ -126874,18 +126896,41 @@ struct sched_hint {
 	__u32 magic;
 	__u32 version;
 	__u8 compute_dense;
-	__u8 branch_dense;
 	__u8 memory_dense;
 	__u8 atomic_dense;
-	__u8 io_dense;
 	__u8 unshared;
-	__u8 compute_prep;
-	__u8 reserved_pad;
-	__u64 atomic_magic;
-	__u64 dep_magic;
-	__u64 unshared_magic;
 	__u8 dep_role;
-	__u8 reserved2[23];
+	__u8 reserved[3];
+	__u64 atomic_magic;
+	__u64 unshared_magic;
+	__u64 dep_magic;
+	__u64 memory_magic;
+	__u8 reserved2[16];
+};
+
+struct sched_hint_area {
+	struct list_head segments;
+	long unsigned int nr_segments;
+	long unsigned int total_slots;
+	struct mutex lock;
+};
+
+struct vm_special_mapping {
+	const char *name;
+	struct page **pages;
+	vm_fault_t (*fault)(const struct vm_special_mapping *, struct vm_area_struct *, struct vm_fault *);
+	int (*mremap)(const struct vm_special_mapping *, struct vm_area_struct *);
+	void (*close)(const struct vm_special_mapping *, struct vm_area_struct *);
+};
+
+struct sched_hint_segment {
+	struct vm_special_mapping spec;
+	long unsigned int uaddr_base;
+	long unsigned int nr_pages;
+	long unsigned int nr_slots_used;
+	struct page **pages;
+	long unsigned int *slot_bitmap;
+	struct list_head node;
 };
 
 struct sched_mm_cid {
@@ -131483,6 +131528,11 @@ struct slabinfo {
 	unsigned int cache_order;
 };
 
+struct slice_timer {
+	struct hrtimer timer;
+	void *cookie;
+};
+
 struct slot___2 {
 	u8 bus;
 	u8 device;
@@ -132048,6 +132098,7 @@ struct socket__safe_trusted_or_null {
 struct socket_alloc {
 	struct socket socket;
 	struct inode vfs_inode;
+	long: 64;
 	long: 64;
 	long: 64;
 	long: 64;
@@ -133196,7 +133247,7 @@ struct suspend_stats {
 	unsigned int success;
 	unsigned int fail;
 	int last_failed_dev;
-	char failed_devs[80];
+	char failed_devs[2][40];
 	int last_failed_errno;
 	int errno[2];
 	int last_failed_step;
@@ -135158,8 +135209,13 @@ struct task_struct {
 	struct user_event_mm *user_event_mm;
 	struct unwind_task_info unwind_info;
 	struct sched_hint *sched_hint_kaddr;
-	struct page *sched_hint_page;
+	struct sched_hint_segment *sched_hint_seg;
+	int sched_hint_slot;
 	struct thread_struct thread;
+	long: 64;
+	long: 64;
+	long: 64;
+	long: 64;
 	long: 64;
 	long: 64;
 	long: 64;
@@ -136753,7 +136809,7 @@ struct tdx_sys_info_td_conf {
 	u16 num_cpuid_config;
 	u16 max_vcpus_per_td;
 	u64 cpuid_config_leaves[128];
-	u64 cpuid_config_values[256];
+	u64 cpuid_config_values[128][2];
 };
 
 struct tdx_sys_info {
@@ -138317,7 +138373,7 @@ struct tpm2_auth {
 	u8 attrs;
 	__be32 ordinal;
 	u32 name_h[3];
-	u8 name[198];
+	u8 name[3][66];
 };
 
 struct tpm2_cap_handles {
@@ -138834,7 +138890,7 @@ struct trace_buffer_meta {
 
 struct trace_buffer_struct {
 	int nesting;
-	char buffer[4096];
+	char buffer[4][1024];
 };
 
 struct trace_probe_event;
@@ -153694,7 +153750,7 @@ struct vlan_ethhdr {
 struct vlan_group {
 	unsigned int nr_vlan_devs;
 	struct hlist_node hlist;
-	struct net_device **vlan_devices_arrays[16];
+	struct net_device **vlan_devices_arrays[2][8];
 };
 
 struct vlan_hdr {
@@ -153848,14 +153904,6 @@ struct vm_operations_struct {
 	int (*set_policy)(struct vm_area_struct *, struct mempolicy *);
 	struct mempolicy * (*get_policy)(struct vm_area_struct *, long unsigned int, long unsigned int *);
 	struct page * (*find_normal_page)(struct vm_area_struct *, long unsigned int);
-};
-
-struct vm_special_mapping {
-	const char *name;
-	struct page **pages;
-	vm_fault_t (*fault)(const struct vm_special_mapping *, struct vm_area_struct *, struct vm_fault *);
-	int (*mremap)(const struct vm_special_mapping *, struct vm_area_struct *);
-	void (*close)(const struct vm_special_mapping *, struct vm_area_struct *);
 };
 
 struct vm_stack {
@@ -155677,8 +155725,8 @@ struct x86_hybrid_pmu {
 		long unsigned int acr_cause_mask[1];
 	};
 	struct event_constraint unconstrained;
-	u64 hw_cache_event_ids[42];
-	u64 hw_cache_extra_regs[42];
+	u64 hw_cache_event_ids[7][3][2];
+	u64 hw_cache_extra_regs[7][3][2];
 	struct event_constraint *event_constraints;
 	struct event_constraint *pebs_constraints;
 	struct extra_reg *extra_regs;
@@ -156072,8 +156120,8 @@ struct xa_node {
 	};
 	void *slots[64];
 	union {
-		long unsigned int tags[3];
-		long unsigned int marks[3];
+		long unsigned int tags[3][1];
+		long unsigned int marks[3][1];
 	};
 };
 
