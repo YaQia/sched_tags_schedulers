@@ -1128,7 +1128,8 @@ static bool is_cpu_busy(s32 cpu);
 static bool atomic_dense_mask(const struct task_struct *p,
 			      struct bpf_cpumask *mask)
 {
-	struct cpu_ctx *cctx;
+	struct bpf_cpumask *scratch, *smt;
+	struct cpu_ctx *cctx, *cur;
 	u32	       *leader;
 	u64		magic;
 
@@ -1144,10 +1145,26 @@ static bool atomic_dense_mask(const struct task_struct *p,
 		return false;
 
 	cctx = try_lookup_cpu_ctx(*leader);
-	if (!cctx || !cctx->smt_cpumask)
+	if (!cctx)
 		return false;
 
-	bpf_cpumask_and(mask, cast_mask(mask), cast_mask(cctx->smt_cpumask));
+	smt = cctx->smt_cpumask;
+	if (!smt)
+		return false;
+
+	/*
+	 * smt_cpumask contains the sibling(s), not the leader CPU itself.
+	 * Atomic co-location wants the whole core.
+	 */
+	cur = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
+	scratch = cur ? cur->tag_scratch : NULL;
+	if (likely(scratch)) {
+		bpf_cpumask_copy(scratch, cast_mask(smt));
+		bpf_cpumask_set_cpu(*leader, scratch);
+		bpf_cpumask_and(mask, cast_mask(mask), cast_mask(scratch));
+	} else {
+		bpf_cpumask_and(mask, cast_mask(mask), cast_mask(smt));
+	}
 	return true;
 }
 
@@ -1160,7 +1177,7 @@ static bool memory_dense_mask(const struct task_struct *p,
 			      struct bpf_cpumask *mask)
 {
 	const struct cpumask *range;
-	struct bpf_cpumask *scratch;
+	struct bpf_cpumask *scratch, *smt, *l3;
 	struct cpu_ctx *cctx, *cur;
 	struct memory_key key;
 	u32 *leader;
@@ -1178,13 +1195,30 @@ static bool memory_dense_mask(const struct task_struct *p,
 	if (!cctx)
 		return false;
 
+	smt = cctx->smt_cpumask;
+	l3  = cctx->l3_cpumask;
+
+	/*
+	 * smt_cpumask contains the sibling(s), not the leader CPU itself.
+	 * All core masks below add the leader explicitly.
+	 */
+	cur = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
+	scratch = cur ? cur->tag_scratch : NULL;
+
 	state = get_memory_dense_state(p);
 
 	if (state & SCHED_MEMORY_WRITE_HEAVY) {
-		if (!cctx->smt_cpumask)
+		if (!smt)
 			return false;
-		bpf_cpumask_and(mask, cast_mask(mask),
-				cast_mask(cctx->smt_cpumask));
+
+		if (likely(scratch)) {
+			bpf_cpumask_copy(scratch, cast_mask(smt));
+			bpf_cpumask_set_cpu(*leader, scratch);
+			bpf_cpumask_and(mask, cast_mask(mask),
+					cast_mask(scratch));
+		} else {
+			bpf_cpumask_and(mask, cast_mask(mask), cast_mask(smt));
+		}
 		return true;
 	}
 
@@ -1192,25 +1226,22 @@ static bool memory_dense_mask(const struct task_struct *p,
 	 * READ_MOSTLY: same LLC, different physical core.  If LLC topology
 	 * is unavailable, fall back to the leader core.
 	 */
-	range = cctx->l3_cpumask ? cast_mask(cctx->l3_cpumask) :
-				   (cctx->smt_cpumask ?
-					    cast_mask(cctx->smt_cpumask) : NULL);
+	range = l3 ? cast_mask(l3) : (smt ? cast_mask(smt) : NULL);
 	if (!range)
 		return false;
 
 	bpf_cpumask_and(mask, cast_mask(mask), range);
 
-	if (!cctx->l3_cpumask || !cctx->smt_cpumask)
+	if (!l3 || !smt)
 		return true;
 
 	/*
-	 * Subtract the leader core from the LLC mask using the per-CPU
-	 * scratch.  The core mask is tiny, so iterate its set bits.
+	 * Subtract the whole leader core from the LLC mask using the
+	 * per-CPU scratch.  The core mask is tiny, so iterate its set bits.
 	 */
-	cur = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
-	scratch = cur ? cur->tag_scratch : NULL;
-	if (scratch) {
-		bpf_cpumask_copy(scratch, cast_mask(cctx->smt_cpumask));
+	if (likely(scratch)) {
+		bpf_cpumask_copy(scratch, cast_mask(smt));
+		bpf_cpumask_set_cpu(*leader, scratch);
 		bpf_for(i, 0, NR_CPUS) {
 			cpu = bpf_cpumask_first(cast_mask(scratch));
 			if (cpu >= nr_cpu_ids)
@@ -1318,7 +1349,7 @@ static s32 pick_from_tag_mask(struct task_ctx *tctx, s32 prev_cpu,
 	/* No idle CPU: walk the set bits of the mask. */
 	cctx = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
 	scratch = cctx ? cctx->tag_scratch : NULL;
-	if (scratch) {
+	if (likely(scratch)) {
 		bpf_cpumask_copy(scratch, cmask);
 		bpf_for(i, 0, NR_CPUS) {
 			cpu = bpf_cpumask_first(cast_mask(scratch));
@@ -2029,12 +2060,26 @@ static bool keep_running(const struct task_struct *p, s32 cpu)
 	int		      node    = __COMPAT_scx_bpf_cpu_node(cpu);
 	const struct cpumask *primary = cast_mask(primary_cpumask), *smt;
 	const struct cpumask *idle_smtmask, *idle_cpumask;
+	struct bpf_cpumask   *tag_mask;
+	struct task_ctx	     *tctx;
 	struct cpu_ctx	     *cctx;
 	bool		      ret;
 
 	/* Do not keep running if the task doesn't need to run */
 	if (!is_queued(p))
 		return false;
+
+	/*
+	 * Do not keep a tagged task on a CPU outside its tag mask; let the
+	 * enqueue path place it back into the ideal set.
+	 */
+	tctx = try_lookup_task_ctx(p);
+	if (tctx && tctx->has_tag_mask) {
+		tag_mask = tctx->tag_cpumask;
+		if (tag_mask &&
+		    !bpf_cpumask_test_cpu(cpu, cast_mask(tag_mask)))
+			return false;
+	}
 
 	/*
 	 * Do not keep running if the CPU is not in the primary domain and
@@ -2104,7 +2149,9 @@ static bool dispatch_tagged_task(s32 cpu, int node)
 	bpf_rcu_read_lock();
 	bpf_for_each(scx_dsq, p, dsq_id, 0) {
 		struct task_struct *task;
+		struct bpf_cpumask *tag_mask;
 		struct task_ctx *tctx;
+		bool is_tagged;
 		s32 pid = p->pid;
 
 		if (scanned >= TAG_SCAN_MAX) {
@@ -2127,17 +2174,25 @@ static bool dispatch_tagged_task(s32 cpu, int node)
 		}
 
 		tctx = try_lookup_task_ctx(task);
-		if (!tctx ||
-		    (tctx->has_tag_mask &&
-		     !bpf_cpumask_test_cpu(cpu, cast_mask(tctx->tag_cpumask)))) {
+		if (!tctx) {
 			bpf_task_release(task);
 			continue;
+		}
+
+		is_tagged = tctx->has_tag_mask;
+		if (is_tagged) {
+			tag_mask = tctx->tag_cpumask;
+			if (!tag_mask ||
+			    !bpf_cpumask_test_cpu(cpu, cast_mask(tag_mask))) {
+				bpf_task_release(task);
+				continue;
+			}
 		}
 
 		if (scx_bpf_dsq_move(BPF_FOR_EACH_ITER, task,
 				     SCX_DSQ_LOCAL_ON | cpu, 0)) {
 			moved  = true;
-			tagged = tctx->has_tag_mask;
+			tagged = is_tagged;
 		}
 		bpf_task_release(task);
 		break;
@@ -3048,7 +3103,8 @@ void BPF_STRUCT_OPS(labeled_exit, struct scx_exit_info *ei)
 	UEI_RECORD(uei, ei);
 }
 
-SCX_OPS_DEFINE(labeled_ops, .select_cpu = (void *)labeled_select_cpu,
+SCX_OPS_DEFINE(labeled_ops,
+	       .select_cpu = (void *)labeled_select_cpu,
 	       .enqueue	    = (void *)labeled_enqueue,
 	       .dispatch    = (void *)labeled_dispatch,
 	       .running	    = (void *)labeled_running,
@@ -3058,5 +3114,6 @@ SCX_OPS_DEFINE(labeled_ops, .select_cpu = (void *)labeled_select_cpu,
 	       .set_cpumask = (void *)labeled_set_cpumask,
 	       .enable	    = (void *)labeled_enable,
 	       .init_task   = (void *)labeled_init_task,
-	       .init = (void *)labeled_init, .exit = (void *)labeled_exit,
+	       .init	    = (void *)labeled_init,
+	       .exit	    = (void *)labeled_exit,
 	       .timeout_ms = 5000, .name = "flash");
