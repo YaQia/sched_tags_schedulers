@@ -554,13 +554,13 @@ static bool memory_key_from_hint(const struct task_struct *p,
 	if (!hint)
 		return false;
 	state = hint->memory_dense;
-	if (!(state & (SCHED_MEMORY_READ_MOSTLY | SCHED_MEMORY_WRITE_HEAVY)))
+	if (!(state & (SCHED_HINT_MEMORY_READ_MOSTLY | SCHED_HINT_MEMORY_WRITE_HEAVY)))
 		return false;
 	if (!hint->memory_magic)
 		return false;
 
 	key->magic = hint->memory_magic;
-	if (state & SCHED_MEMORY_GLOBAL) {
+	if (state & SCHED_HINT_MEMORY_GLOBAL) {
 		key->mm = 0;
 	} else {
 		key->mm = (u64)p->mm;
@@ -1073,9 +1073,9 @@ static bool compute_dense_mask(const struct task_struct *p,
 	const struct cpumask *half = NULL;
 	u8 hint = get_compute_dense_mask(p);
 
-	if ((hint & SCHED_COMPUTE_INT) && int_dense_cpumask)
+	if ((hint & SCHED_HINT_COMPUTE_INT) && int_dense_cpumask)
 		half = cast_mask(int_dense_cpumask);
-	else if ((hint & (SCHED_COMPUTE_FLOAT | SCHED_COMPUTE_SIMD)) &&
+	else if ((hint & (SCHED_HINT_COMPUTE_FLOAT | SCHED_HINT_COMPUTE_SIMD)) &&
 		 simd_dense_cpumask)
 		half = cast_mask(simd_dense_cpumask);
 
@@ -1207,7 +1207,7 @@ static bool memory_dense_mask(const struct task_struct *p,
 
 	state = get_memory_dense_state(p);
 
-	if (state & SCHED_MEMORY_WRITE_HEAVY) {
+	if (state & SCHED_HINT_MEMORY_WRITE_HEAVY) {
 		if (!smt)
 			return false;
 

@@ -26743,32 +26743,30 @@ enum scan_result {
 };
 
 enum sched_hint_atomic_dense {
-	SCHED_ATOMIC_NONE = 0,
-	SCHED_ATOMIC_DENSE = 1,
-	SCHED_ATOMIC_GLOBAL = 2,
+	SCHED_HINT_ATOMIC_NONE = 0,
+	SCHED_HINT_ATOMIC_DENSE = 1,
+	SCHED_HINT_ATOMIC_GLOBAL = 2,
 };
 
 enum sched_hint_compute_dense {
-	SCHED_COMPUTE_NONE = 0,
-	SCHED_COMPUTE_INT = 1,
-	SCHED_COMPUTE_FLOAT = 2,
-	SCHED_COMPUTE_SIMD = 4,
-	SCHED_COMPUTE_CTRL = 8,
+	SCHED_HINT_COMPUTE_NONE = 0,
+	SCHED_HINT_COMPUTE_INT = 1,
+	SCHED_HINT_COMPUTE_FLOAT = 2,
+	SCHED_HINT_COMPUTE_SIMD = 4,
+	SCHED_HINT_COMPUTE_CTRL = 8,
 };
 
-enum sched_hint_dep_role {
-	SCHED_DEP_NONE = 0,
-	SCHED_DEP_PRODUCER = 1,
-	SCHED_DEP_CONSUMER = 2,
-	SCHED_DEP_BOTH = 3,
-	SCHED_DEP_GLOBAL = 4,
+enum sched_hint_handoff {
+	SCHED_HINT_HANDOFF_NONE = 0,
+	SCHED_HINT_HANDOFF_ACTIVE = 1,
+	SCHED_HINT_HANDOFF_GLOBAL = 2,
 };
 
 enum sched_hint_memory_dense {
-	SCHED_MEMORY_NONE = 0,
-	SCHED_MEMORY_READ_MOSTLY = 1,
-	SCHED_MEMORY_WRITE_HEAVY = 2,
-	SCHED_MEMORY_GLOBAL = 4,
+	SCHED_HINT_MEMORY_NONE = 0,
+	SCHED_HINT_MEMORY_READ_MOSTLY = 1,
+	SCHED_HINT_MEMORY_WRITE_HEAVY = 2,
+	SCHED_HINT_MEMORY_GLOBAL = 4,
 };
 
 enum sched_hint_metadata {
@@ -26777,9 +26775,9 @@ enum sched_hint_metadata {
 };
 
 enum sched_hint_unshared {
-	SCHED_UNSHARED_NONE = 0,
-	SCHED_UNSHARED_HELD = 1,
-	SCHED_UNSHARED_GLOBAL = 2,
+	SCHED_HINT_UNSHARED_NONE = 0,
+	SCHED_HINT_UNSHARED_HELD = 1,
+	SCHED_HINT_UNSHARED_GLOBAL = 2,
 };
 
 enum sched_tunable_scaling {
@@ -126899,11 +126897,11 @@ struct sched_hint {
 	__u8 memory_dense;
 	__u8 atomic_dense;
 	__u8 unshared;
-	__u8 dep_role;
+	__u8 handoff;
 	__u8 reserved[3];
 	__u64 atomic_magic;
 	__u64 unshared_magic;
-	__u64 dep_magic;
+	__u64 handoff_magic;
 	__u64 memory_magic;
 	__u8 reserved2[16];
 };
