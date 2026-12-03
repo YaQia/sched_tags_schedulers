@@ -367,6 +367,11 @@ struct memory_key {
 	u64 magic;
 };
 
+struct handoff_key {
+	u64 mm;
+	u64 magic;
+};
+
 /*
  * Per-task local storage.
  *
@@ -987,13 +992,21 @@ static bool is_llc_busy(s32 cpu)
  * Return true if the waker commits to release the CPU after waking up @p,
  * false otherwise.
  */
-static bool is_wake_sync(const struct task_struct *current, s32 prev_cpu,
-			 s32 this_cpu, u64 wake_flags)
+static bool is_wake_sync(const struct task_struct *current, u64 wake_flags,
+			 bool handoff)
 {
 	if (no_wake_sync)
 		return false;
 
-	return (wake_flags & SCX_WAKE_SYNC) && !(current->flags & PF_EXITING);
+	if (current->flags & PF_EXITING)
+		return false;
+
+	/*
+	 * A handoff tag is the same promise for tagged peers: the waker
+	 * is about to release its CPU for the wakee.  It is the only such
+	 * signal for futex/eventfd wakeups, which do not carry WF_SYNC.
+	 */
+	return (wake_flags & SCX_WAKE_SYNC) || handoff;
 }
 
 /*
@@ -1062,6 +1075,51 @@ static inline u8 get_memory_dense_state(const struct task_struct *p)
 	if (!p->sched_hint_kaddr)
 		return 0;
 	return p->sched_hint_kaddr->memory_dense;
+}
+
+static bool handoff_key_from_hint(const struct task_struct *p,
+				  struct handoff_key *key)
+{
+	const struct sched_hint *hint = p->sched_hint_kaddr;
+	u8 state;
+
+	if (!hint)
+		return false;
+	state = hint->handoff;
+	if (!(state & SCHED_HINT_HANDOFF_ACTIVE) || !hint->handoff_magic)
+		return false;
+
+	key->magic = hint->handoff_magic;
+	if (state & SCHED_HINT_HANDOFF_GLOBAL) {
+		key->mm = 0;
+	} else {
+		key->mm = (u64)p->mm;
+		if (!key->mm)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Return true if @current is the handoff peer of @p.  This is the direct
+ * sync-wakeup signal for the tag: the waker is known here, so there is no
+ * need to remember a previous quiescent.
+ */
+static bool handoff_sync(struct task_struct *p, const struct task_struct *cur)
+{
+	struct handoff_key pkey, ckey;
+
+
+	if (!cur || cur == p || is_pcpu_task(p))
+		return false;
+
+	if (!handoff_key_from_hint(p, &pkey))
+		return false;
+	if (!handoff_key_from_hint(cur, &ckey))
+		return false;
+	if (pkey.mm != ckey.mm || pkey.magic != ckey.magic)
+		return false;
+	return true;
 }
 
 /*
@@ -1384,7 +1442,7 @@ static s32 pick_preferred_cpu(struct task_struct *p, struct task_ctx *tctx,
 {
 	*is_idle = false;
 
-	if (!has_tag_preference(p))
+	if (unlikely(!has_tag_preference(p)))
 		return -1;
 
 	if (!build_tag_mask(p, tctx))
@@ -1410,7 +1468,7 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	const struct cpumask	 *primary, *p_mask, *l2_mask, *l3_mask;
 	int			  node;
 	s32			  this_cpu = bpf_get_smp_processor_id(), cpu;
-	bool			  is_prev_allowed;
+	bool			  is_prev_allowed, handoff;
 
 	primary = cast_mask(primary_cpumask);
 	if (!primary)
@@ -1423,11 +1481,23 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	}
 
 	/*
+	 * A handoff tag is a strict sync-wakeup signal.  Only consider it
+	 * on a real wakeup; enqueue-only paths call here with wake_flags=0.
+	 *
+	 * It has to be resolved before the built-in idle selection: that
+	 * policy almost always returns a CPU, which would make the handoff
+	 * placement below unreachable.
+	 */
+	handoff = (wake_flags & SCX_WAKE_TTWU) && handoff_sync(p, current);
+
+	/*
 	 * Use the built-in idle CPU selection policy, if enabled.
 	 */
-	cpu = pick_idle_cpu_builtin(p, prev_cpu, wake_flags, is_idle);
-	if (cpu >= 0)
-		return cpu;
+	if (!handoff) {
+		cpu = pick_idle_cpu_builtin(p, prev_cpu, wake_flags, is_idle);
+		if (cpu >= 0)
+			return cpu;
+	}
 
 	/*
 	 * Use the custom idle CPU selection policy if the built-in policy
@@ -1465,8 +1535,10 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	 * waker's CPU if possible, as it's going to release the CPU right
 	 * after the wakeup, so it can be considered as idle and, possibly,
 	 * cache hot.
+	 *
+	 * A handoff tag feeds the same decision as WF_SYNC.
 	 */
-	if (is_wake_sync(current, prev_cpu, this_cpu, wake_flags)) {
+	if (is_wake_sync(current, wake_flags, handoff)) {
 		bool share_llc = cpus_share_llc(prev_cpu, this_cpu);
 
 		/*
@@ -1480,7 +1552,7 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		 *  - if SMT is enabled, check if it's a full-idle core;
 		 *  - if SMT is disabled, check if the CPU is idle.
 		 */
-		if (is_prev_allowed && share_llc &&
+		if (!handoff && is_prev_allowed && share_llc &&
 		    (!smt_enabled ||
 		     bpf_cpumask_test_cpu(prev_cpu, idle_smtmask)) &&
 		    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
@@ -3116,4 +3188,4 @@ SCX_OPS_DEFINE(labeled_ops,
 	       .init_task   = (void *)labeled_init_task,
 	       .init	    = (void *)labeled_init,
 	       .exit	    = (void *)labeled_exit,
-	       .timeout_ms = 5000, .name = "flash");
+	       .timeout_ms = 5000, .name = "labeled");
