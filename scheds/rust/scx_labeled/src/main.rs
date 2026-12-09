@@ -289,6 +289,15 @@ struct Opts {
     #[clap(short = 'k', long, action = clap::ArgAction::SetTrue)]
     local_kthreads: bool,
 
+    /// Disable the bounded slice fallback for unshared lock holders.
+    ///
+    /// By default, when a holder is about to be preempted and a more
+    /// deserving waiter is blocked on the same lock, the holder gets one
+    /// extra slice to finish the critical section.  Disabling this leaves
+    /// only placement avoidance.
+    #[clap(long, action = clap::ArgAction::SetTrue)]
+    no_unshared_slice_fallback: bool,
+
     /// Disable direct dispatch during synchronous wakeups.
     ///
     /// Enabling this option can lead to a more uniform load distribution across available cores,
@@ -464,6 +473,7 @@ impl<'a> Scheduler<'a> {
         rodata.no_wake_sync = opts.no_wake_sync;
         rodata.tickless_sched = opts.tickless;
         rodata.native_priority = opts.native_priority;
+        rodata.unshared_slice_fallback = !opts.no_unshared_slice_fallback;
         rodata.slice_lag_scaling = opts.slice_lag_scaling;
         rodata.builtin_idle = !opts.no_builtin_idle;
         rodata.slice_max = opts.slice_us * 1000;

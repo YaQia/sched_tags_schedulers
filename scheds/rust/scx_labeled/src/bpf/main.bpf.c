@@ -149,6 +149,17 @@ const volatile bool builtin_idle;
 const volatile bool native_priority;
 
 /*
+ * Bounded fallback for slice-end priority inversion.
+ *
+ * Placement avoidance handles a task being put on a lock holder's CPU, but
+ * a task already queued there can still preempt the holder when its slice
+ * expires.  When this is enabled, the holder gets one extra slice if a
+ * higher-vtime waiter is blocked on the same lock.  This is much narrower
+ * than the old "extend for any waiter, up to four times" behavior.
+ */
+const volatile bool unshared_slice_fallback = true;
+
+/*
  * Enable tickless mode.
  */
 const volatile bool tickless_sched;
@@ -372,6 +383,11 @@ struct handoff_key {
 	u64 magic;
 };
 
+struct unshared_key {
+	u64 mm;
+	u64 magic;
+};
+
 /*
  * Per-task local storage.
  *
@@ -410,10 +426,10 @@ struct task_ctx {
 	u32 waker_pid;
 
 	/*
-	 * If the task sleeps because unshared resources, unshared_magic
-	 * will be set. Memorize it here.
+	 * If the task sleeps because of an unshared resource, the exact
+	 * lock key is memorized here so wakeup can remove the right waiter.
 	 */
-	u64 unshared_magic;
+	struct unshared_key unshared_key;
 	u32 unshared_extend_slice_cnt;
 
 	/*
@@ -468,10 +484,15 @@ struct {
 	__uint(max_entries, 256);
 } atomic_refcount SEC(".maps");
 
+struct unshared_state {
+	u32 count;
+	u64 min_vtime;
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__type(key, u64); // unshared_magic
-	__type(value, u32); // waiter count
+	__type(key, struct unshared_key);
+	__type(value, struct unshared_state);
 	__uint(max_entries, 256);
 } unshared_refcount SEC(".maps");
 
@@ -596,34 +617,131 @@ static void memory_hint_register(struct task_ctx *tctx,
 	tctx->memory_key = *key;
 }
 
-static void unshared_waiter_add(u64 magic)
+static inline bool unshared_has_role(const struct task_struct *p, u8 role)
 {
-	u32 one = 1;
-	u32 *cnt;
+	const struct sched_hint *hint = p->sched_hint_kaddr;
 
-	if (!magic)
+	return hint && (hint->unshared & role);
+}
+
+/*
+ * Build the unshared map key from the task's active unshared hint.  Local keys are
+ * scoped by mm, because parent and child share the per-process salt and a
+ * local pointer key can otherwise collide after fork.  Global keys use mm=0.
+ */
+static bool unshared_key_from_hint(const struct task_struct *p,
+				   struct unshared_key *key)
+{
+	const struct sched_hint *hint = p->sched_hint_kaddr;
+	u8 state;
+
+	if (!hint)
+		return false;
+	state = hint->unshared;
+	if (!(state & (SCHED_HINT_UNSHARED_HELD | SCHED_HINT_UNSHARED_WAIT)))
+		return false;
+	if (!hint->unshared_magic)
+		return false;
+
+	key->magic = hint->unshared_magic;
+	if (state & SCHED_HINT_UNSHARED_GLOBAL) {
+		key->mm = 0;
+	} else {
+		key->mm = (u64)p->mm;
+		if (!key->mm)
+			return false;
+	}
+	return true;
+}
+
+static void unshared_waiter_add(const struct unshared_key *key, u64 vtime)
+{
+	struct unshared_state *st;
+	struct unshared_state new = {
+		.count = 1,
+		.min_vtime = vtime,
+	};
+
+	if (!key->magic)
 		return;
-	cnt = bpf_map_lookup_elem(&unshared_refcount, &magic);
-	if (cnt) {
-		__sync_fetch_and_add(cnt, 1);
+	st = bpf_map_lookup_elem(&unshared_refcount, key);
+	if (st) {
+		__sync_fetch_and_add(&st->count, 1);
+		/*
+		 * The min is intentionally conservative: removing a waiter
+		 * leaves it stale until the count drops to zero.  A stale
+		 * (smaller) min only causes extra preemption avoidance.
+		 */
+		if (time_before(vtime, st->min_vtime))
+			st->min_vtime = vtime;
 		return;
 	}
-	if (bpf_map_update_elem(&unshared_refcount, &magic, &one, BPF_NOEXIST)) {
-		cnt = bpf_map_lookup_elem(&unshared_refcount, &magic);
-		if (cnt)
-			__sync_fetch_and_add(cnt, 1);
+	if (bpf_map_update_elem(&unshared_refcount, key, &new, BPF_NOEXIST)) {
+		st = bpf_map_lookup_elem(&unshared_refcount, key);
+		if (st) {
+			__sync_fetch_and_add(&st->count, 1);
+			if (time_before(vtime, st->min_vtime))
+				st->min_vtime = vtime;
+		}
 	}
 }
 
-static void unshared_waiter_del(u64 magic)
+static void unshared_waiter_del(const struct unshared_key *key)
 {
-	u32 *cnt;
+	struct unshared_state *st;
 
-	if (!magic)
+	if (!key->magic)
 		return;
-	cnt = bpf_map_lookup_elem(&unshared_refcount, &magic);
-	if (cnt && *cnt > 0 && __sync_sub_and_fetch(cnt, 1) == 0)
-		bpf_map_delete_elem(&unshared_refcount, &magic);
+	st = bpf_map_lookup_elem(&unshared_refcount, key);
+	if (st && st->count > 0 && __sync_sub_and_fetch(&st->count, 1) == 0)
+		bpf_map_delete_elem(&unshared_refcount, key);
+}
+
+/*
+ * Return true if placing @p on @cpu would let it preempt a lock holder while
+ * a more deserving waiter is blocked on the same lock.  The test is:
+ *
+ *     min_waiter_vtime < p->vtime < holder->vtime
+ *
+ * A smaller vtime means the task should run earlier.
+ */
+static bool unshared_preempt_avoid(struct task_struct *p, s32 cpu)
+{
+	struct task_struct *cur;
+	struct unshared_state *st;
+	struct unshared_key hkey, pkey;
+	u64 pvtime, cvtime;
+
+	bpf_rcu_read_lock();
+	cur = __COMPAT_scx_bpf_cpu_curr(cpu);
+	if (!cur || cur == p || (cur->flags & PF_IDLE))
+		goto out;
+	if (!unshared_has_role(cur, SCHED_HINT_UNSHARED_HELD) ||
+	    !unshared_key_from_hint(cur, &hkey))
+		goto out;
+	pvtime = p->scx.dsq_vtime;
+	cvtime = cur->scx.dsq_vtime;
+	bpf_rcu_read_unlock();
+
+	/*
+	 * If the candidate itself is waiting on this lock, running it cannot
+	 * make progress: it would just spin or block again while the holder
+	 * is preempted.  Keep the holder running instead.
+	 */
+	if (unshared_has_role(p, SCHED_HINT_UNSHARED_WAIT) &&
+	    unshared_key_from_hint(p, &pkey) &&
+	    pkey.mm == hkey.mm && pkey.magic == hkey.magic)
+		return true;
+
+	if (!time_before(pvtime, cvtime))
+		return false;
+	st = bpf_map_lookup_elem(&unshared_refcount, &hkey);
+	if (!st || !st->count)
+		return false;
+	return time_before(st->min_vtime, pvtime);
+out:
+	bpf_rcu_read_unlock();
+	return false;
 }
 
 /*
@@ -1963,7 +2081,8 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 	/*
 	 * If the CPU is not busy dispatch tasks in a round-robin fashion.
 	 */
-	if (direct_dispatch && !is_cpu_busy(cpu)) {
+	if (direct_dispatch && !is_cpu_busy(cpu) &&
+	    !unshared_preempt_avoid(p, cpu)) {
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
 				   task_slice(p, cpu), enq_flags);
 		__sync_fetch_and_add(&nr_direct_dispatches, 1);
@@ -2022,8 +2141,12 @@ out_kick:
 /*
  * Return true if the @p can be enqueued to the @cpu DSQ, false otherwise.
  */
-static bool can_enqueue_to_cpu(const struct task_struct *p, s32 cpu)
+static bool can_enqueue_to_cpu(struct task_struct *p, s32 cpu, bool is_idle)
 {
+	/* An idle CPU has no running holder, so avoidance is unnecessary. */
+	if (!is_idle && unshared_preempt_avoid(p, cpu))
+		return false;
+
 	if (local_pcpu && is_pcpu_task(p))
 		return true;
 
@@ -2087,7 +2210,8 @@ void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 		return;
 	}
 
-	if (!scx_bpf_task_running(p) && can_enqueue_to_cpu(p, target_cpu)) {
+	if (!scx_bpf_task_running(p) &&
+	    can_enqueue_to_cpu(p, target_cpu, is_idle)) {
 		scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(target_cpu),
 					 task_slice(p, target_cpu),
 					 p->scx.dsq_vtime, enq_flags);
@@ -2412,7 +2536,7 @@ void BPF_STRUCT_OPS(labeled_running, struct task_struct *p)
 	if (!tctx)
 		return;
 
-	if (tctx->unshared_extend_slice_cnt > 0) {
+	if (unshared_slice_fallback && tctx->unshared_extend_slice_cnt > 0) {
 		if (!p->sched_hint_kaddr || !p->sched_hint_kaddr->unshared)
 			tctx->unshared_extend_slice_cnt = 0;
 	}
@@ -2468,23 +2592,24 @@ void BPF_STRUCT_OPS(labeled_stopping, struct task_struct *p, bool runnable)
 	p->scx.dsq_vtime +=
 		scale_by_task_normalized_weight_inverse(p, slice);
 
-	if (runnable && p->sched_hint_kaddr && p->sched_hint_kaddr->unshared) {
-		u64  magic = p->sched_hint_kaddr->unshared_magic;
-		u32 *waiter_cnt;
-		waiter_cnt = bpf_map_lookup_elem(&unshared_refcount, &magic);
-		dbg_msg("%s[%d] stopping, magic = 0x%x, waiter_cnt = %p",
-			p->comm, p->pid, magic, waiter_cnt);
-		if (magic &&
-		    (waiter_cnt =
-			     bpf_map_lookup_elem(&unshared_refcount, &magic)) &&
-		    *waiter_cnt > 0) {
-			if (tctx->unshared_extend_slice_cnt < 4) {
+	/*
+	 * If the holder is about to be preempted and a more deserving waiter
+	 * is blocked on the same lock, give it one extra slice.  This covers
+	 * slice-end preemption that placement avoidance cannot prevent.
+	 */
+	if (unshared_slice_fallback && runnable) {
+		struct unshared_key key;
+
+		if (unshared_has_role(p, SCHED_HINT_UNSHARED_HELD) &&
+		    unshared_key_from_hint(p, &key) &&
+		    tctx->unshared_extend_slice_cnt < 1) {
+			struct unshared_state *st;
+
+			st = bpf_map_lookup_elem(&unshared_refcount, &key);
+			if (st && st->count &&
+			    time_before(st->min_vtime, p->scx.dsq_vtime)) {
 				tctx->unshared_extend_slice_cnt++;
 				p->scx.slice = task_slice(p, cpu);
-				dbg_msg("%s[%d] keep running because someone is blocked",
-					p->comm, p->pid);
-			} else {
-				tctx->unshared_extend_slice_cnt = 0;
 			}
 		}
 	}
@@ -2509,13 +2634,14 @@ void BPF_STRUCT_OPS(labeled_runnable, struct task_struct *p, u64 enq_flags)
 	/*
 	 * unshared_magic should be cleared when task is awaken.
 	 */
-	if (tctx->unshared_magic) {
-		u64 magic = tctx->unshared_magic;
+	if (tctx->unshared_key.magic) {
+		struct unshared_key key = tctx->unshared_key;
 
-		unshared_waiter_del(magic);
-		tctx->unshared_magic = 0;
+		unshared_waiter_del(&key);
+		tctx->unshared_key.mm = 0;
+		tctx->unshared_key.magic = 0;
 		dbg_msg("%s[%d] runnable, magic = 0x%x", p->comm, p->pid,
-			magic);
+			key.magic);
 	}
 	if (is_atomic_dense(p)) {
 		u64 magic = get_atomic_dense_magic(p);
@@ -2602,14 +2728,15 @@ void BPF_STRUCT_OPS(labeled_quiescent, struct task_struct *p, u64 deq_flags)
 	if (!(deq_flags & SCX_DEQ_SLEEP))
 		return;
 
-	if (p->sched_hint_kaddr && p->sched_hint_kaddr->unshared) {
-		u64 magic = p->sched_hint_kaddr->unshared_magic;
+	{
+		struct unshared_key key;
 
-		if (magic) {
-			unshared_waiter_add(magic);
-			tctx->unshared_magic = magic;
+		if (unshared_has_role(p, SCHED_HINT_UNSHARED_WAIT) &&
+		    unshared_key_from_hint(p, &key)) {
+			unshared_waiter_add(&key, p->scx.dsq_vtime);
+			tctx->unshared_key = key;
 			dbg_msg("%s[%d] is blocked, magic = 0x%x", p->comm,
-				p->pid, magic);
+				p->pid, key.magic);
 		}
 	}
 
