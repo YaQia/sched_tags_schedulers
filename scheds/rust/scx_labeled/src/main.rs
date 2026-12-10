@@ -289,12 +289,11 @@ struct Opts {
     #[clap(short = 'k', long, action = clap::ArgAction::SetTrue)]
     local_kthreads: bool,
 
-    /// Disable the bounded slice fallback for unshared lock holders.
+    /// Disable the dispatch-time keep for unshared lock holders.
     ///
-    /// By default, when a holder is about to be preempted and a more
-    /// deserving waiter is blocked on the same lock, the holder gets one
-    /// extra slice to finish the critical section.  Disabling this leaves
-    /// only placement avoidance.
+    /// By default, when a lock holder is about to be preempted and a more
+    /// deserving waiter is blocked on the same lock, the holder's slice is
+    /// replenished if no runnable candidate is even more deserving.
     #[clap(long, action = clap::ArgAction::SetTrue)]
     no_unshared_slice_fallback: bool,
 

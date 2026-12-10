@@ -149,13 +149,13 @@ const volatile bool builtin_idle;
 const volatile bool native_priority;
 
 /*
- * Bounded fallback for slice-end priority inversion.
+ * Dispatch-time keep for unshared lock holders.
  *
- * Placement avoidance handles a task being put on a lock holder's CPU, but
- * a task already queued there can still preempt the holder when its slice
- * expires.  When this is enabled, the holder gets one extra slice if a
- * higher-vtime waiter is blocked on the same lock.  This is much narrower
- * than the old "extend for any waiter, up to four times" behavior.
+ * When a HELD holder is about to be preempted and a waiter with smaller
+ * vtime is blocked on the same lock, replenish the holder's slice if the
+ * waiter is also more deserving than the next runnable candidate.  This
+ * intentionally favors the lock waiter over a possibly more deserving
+ * ready task.
  */
 const volatile bool unshared_slice_fallback = true;
 
@@ -430,7 +430,6 @@ struct task_ctx {
 	 * lock key is memorized here so wakeup can remove the right waiter.
 	 */
 	struct unshared_key unshared_key;
-	u32 unshared_extend_slice_cnt;
 
 	/*
 	 * Atomic magic registered when the task became runnable. quiescent
@@ -670,7 +669,8 @@ static void unshared_waiter_add(const struct unshared_key *key, u64 vtime)
 		/*
 		 * The min is intentionally conservative: removing a waiter
 		 * leaves it stale until the count drops to zero.  A stale
-		 * (smaller) min only causes extra preemption avoidance.
+		 * (smaller) min only makes the holder more likely to be kept,
+		 * which is the safe direction for the blocked waiter.
 		 */
 		if (time_before(vtime, st->min_vtime))
 			st->min_vtime = vtime;
@@ -695,53 +695,6 @@ static void unshared_waiter_del(const struct unshared_key *key)
 	st = bpf_map_lookup_elem(&unshared_refcount, key);
 	if (st && st->count > 0 && __sync_sub_and_fetch(&st->count, 1) == 0)
 		bpf_map_delete_elem(&unshared_refcount, key);
-}
-
-/*
- * Return true if placing @p on @cpu would let it preempt a lock holder while
- * a more deserving waiter is blocked on the same lock.  The test is:
- *
- *     min_waiter_vtime < p->vtime < holder->vtime
- *
- * A smaller vtime means the task should run earlier.
- */
-static bool unshared_preempt_avoid(struct task_struct *p, s32 cpu)
-{
-	struct task_struct *cur;
-	struct unshared_state *st;
-	struct unshared_key hkey, pkey;
-	u64 pvtime, cvtime;
-
-	bpf_rcu_read_lock();
-	cur = __COMPAT_scx_bpf_cpu_curr(cpu);
-	if (!cur || cur == p || (cur->flags & PF_IDLE))
-		goto out;
-	if (!unshared_has_role(cur, SCHED_HINT_UNSHARED_HELD) ||
-	    !unshared_key_from_hint(cur, &hkey))
-		goto out;
-	pvtime = p->scx.dsq_vtime;
-	cvtime = cur->scx.dsq_vtime;
-	bpf_rcu_read_unlock();
-
-	/*
-	 * If the candidate itself is waiting on this lock, running it cannot
-	 * make progress: it would just spin or block again while the holder
-	 * is preempted.  Keep the holder running instead.
-	 */
-	if (unshared_has_role(p, SCHED_HINT_UNSHARED_WAIT) &&
-	    unshared_key_from_hint(p, &pkey) &&
-	    pkey.mm == hkey.mm && pkey.magic == hkey.magic)
-		return true;
-
-	if (!time_before(pvtime, cvtime))
-		return false;
-	st = bpf_map_lookup_elem(&unshared_refcount, &hkey);
-	if (!st || !st->count)
-		return false;
-	return time_before(st->min_vtime, pvtime);
-out:
-	bpf_rcu_read_unlock();
-	return false;
 }
 
 /*
@@ -864,6 +817,56 @@ static inline u64 nr_tasks_waiting(s32 cpu)
 	return scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) +
 	       scx_bpf_dsq_nr_queued(cpu_to_dsq(cpu)) +
 	       scx_bpf_dsq_nr_queued(node_to_dsq(node));
+}
+
+/*
+ * Vtime of the task that would run next on @cpu if @prev were preempted.
+ * ops.dispatch() is only called after the local DSQ has been checked empty,
+ * so the relevant candidate is the first task of the per-CPU DSQ, then the
+ * node DSQ.  Both are vtime-ordered and peeking them is allowed (unlike the
+ * builtin local DSQ).
+ */
+static bool next_dsq_vtime(s32 cpu, u64 *vtime)
+{
+	int node = __COMPAT_scx_bpf_cpu_node(cpu);
+	struct task_struct *p;
+
+	p = __COMPAT_scx_bpf_dsq_peek(cpu_to_dsq(cpu));
+	if (!p)
+		p = __COMPAT_scx_bpf_dsq_peek(node_to_dsq(node));
+	if (!p)
+		return false;
+
+	*vtime = p->scx.dsq_vtime;
+	return true;
+}
+
+/*
+ * Decide whether @p (the current holder) should keep the CPU at dispatch
+ * time.  The blocked waiter must be more deserving than both @p and the next
+ * runnable candidate; otherwise a genuinely more deserving task preempts.
+ */
+static bool unshared_keep_prev(struct task_struct *p, s32 cpu)
+{
+	struct unshared_key key;
+	struct unshared_state *st;
+	u64 cand_vtime;
+
+	if (!unshared_slice_fallback)
+		return false;
+	if (!unshared_has_role(p, SCHED_HINT_UNSHARED_HELD) ||
+	    !unshared_key_from_hint(p, &key))
+		return false;
+
+	st = bpf_map_lookup_elem(&unshared_refcount, &key);
+	if (!st || !st->count)
+		return false;
+	if (!time_before(st->min_vtime, p->scx.dsq_vtime))
+		return false;
+	if (next_dsq_vtime(cpu, &cand_vtime) &&
+	    !time_before(st->min_vtime, cand_vtime))
+		return false;
+	return true;
 }
 
 /*
@@ -2081,8 +2084,7 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 	/*
 	 * If the CPU is not busy dispatch tasks in a round-robin fashion.
 	 */
-	if (direct_dispatch && !is_cpu_busy(cpu) &&
-	    !unshared_preempt_avoid(p, cpu)) {
+	if (direct_dispatch && !is_cpu_busy(cpu)) {
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
 				   task_slice(p, cpu), enq_flags);
 		__sync_fetch_and_add(&nr_direct_dispatches, 1);
@@ -2141,12 +2143,8 @@ out_kick:
 /*
  * Return true if the @p can be enqueued to the @cpu DSQ, false otherwise.
  */
-static bool can_enqueue_to_cpu(struct task_struct *p, s32 cpu, bool is_idle)
+static bool can_enqueue_to_cpu(const struct task_struct *p, s32 cpu)
 {
-	/* An idle CPU has no running holder, so avoidance is unnecessary. */
-	if (!is_idle && unshared_preempt_avoid(p, cpu))
-		return false;
-
 	if (local_pcpu && is_pcpu_task(p))
 		return true;
 
@@ -2210,8 +2208,7 @@ void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 		return;
 	}
 
-	if (!scx_bpf_task_running(p) &&
-	    can_enqueue_to_cpu(p, target_cpu, is_idle)) {
+	if (!scx_bpf_task_running(p) && can_enqueue_to_cpu(p, target_cpu)) {
 		scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(target_cpu),
 					 task_slice(p, target_cpu),
 					 p->scx.dsq_vtime, enq_flags);
@@ -2419,6 +2416,19 @@ void BPF_STRUCT_OPS(labeled_dispatch, s32 cpu, struct task_struct *prev)
 		return;
 
 	/*
+	 * If the current task is a HELD holder and the blocked waiter is more
+	 * deserving than the next runnable candidate, keep the holder running.
+	 * This runs before any candidate is moved to the local DSQ, so the
+	 * candidate's vtime can still be inspected.  Setting prev->scx.slice
+	 * makes balance_one() set SCX_RQ_BAL_KEEP and pick prev again.
+	 */
+	if (prev && unshared_keep_prev(prev, cpu) &&
+	    keep_running(prev, cpu)) {
+		prev->scx.slice = task_slice(prev, cpu);
+		return;
+	}
+
+	/*
 	 * Try to consume a task from the per-CPU DSQ.
 	 */
 	if (scx_bpf_dsq_move_to_local(cpu_to_dsq(cpu)))
@@ -2536,11 +2546,6 @@ void BPF_STRUCT_OPS(labeled_running, struct task_struct *p)
 	if (!tctx)
 		return;
 
-	if (unshared_slice_fallback && tctx->unshared_extend_slice_cnt > 0) {
-		if (!p->sched_hint_kaddr || !p->sched_hint_kaddr->unshared)
-			tctx->unshared_extend_slice_cnt = 0;
-	}
-
 	tctx->last_run_at = scx_bpf_now();
 
 	/*
@@ -2567,6 +2572,7 @@ void BPF_STRUCT_OPS(labeled_stopping, struct task_struct *p, bool runnable)
 	struct cpu_ctx	*cctx;
 	struct task_ctx *tctx;
 
+	(void)runnable;
 	__sync_fetch_and_sub(&nr_running, 1);
 
 	tctx = try_lookup_task_ctx(p);
@@ -2591,28 +2597,6 @@ void BPF_STRUCT_OPS(labeled_stopping, struct task_struct *p, bool runnable)
 	 */
 	p->scx.dsq_vtime +=
 		scale_by_task_normalized_weight_inverse(p, slice);
-
-	/*
-	 * If the holder is about to be preempted and a more deserving waiter
-	 * is blocked on the same lock, give it one extra slice.  This covers
-	 * slice-end preemption that placement avoidance cannot prevent.
-	 */
-	if (unshared_slice_fallback && runnable) {
-		struct unshared_key key;
-
-		if (unshared_has_role(p, SCHED_HINT_UNSHARED_HELD) &&
-		    unshared_key_from_hint(p, &key) &&
-		    tctx->unshared_extend_slice_cnt < 1) {
-			struct unshared_state *st;
-
-			st = bpf_map_lookup_elem(&unshared_refcount, &key);
-			if (st && st->count &&
-			    time_before(st->min_vtime, p->scx.dsq_vtime)) {
-				tctx->unshared_extend_slice_cnt++;
-				p->scx.slice = task_slice(p, cpu);
-			}
-		}
-	}
 
 	/*
 	 * Update CPU runtime.
