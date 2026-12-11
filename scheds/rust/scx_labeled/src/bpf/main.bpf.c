@@ -343,7 +343,13 @@ struct cpu_ctx {
 	struct bpf_cpumask __kptr *smt_cpumask;
 	struct bpf_cpumask __kptr *l2_cpumask;
 	struct bpf_cpumask __kptr *l3_cpumask;
-	struct bpf_cpumask __kptr *tag_scratch;
+	/*
+	 * Per-CPU temporary masks.  search_mask holds allowed ∩ primary;
+	 * domain_mask holds a temporary L2/L3 intersection and is reused
+	 * sequentially.
+	 */
+	struct bpf_cpumask __kptr *search_mask;
+	struct bpf_cpumask __kptr *domain_mask;
 };
 
 struct {
@@ -395,11 +401,9 @@ struct unshared_key {
  */
 struct task_ctx {
 	/*
-	 * Temporary cpumask for calculating scheduling domains.
+	 * Composed allowed CPU mask: p->cpus_ptr narrowed by the active
+	 * tags.  Allocated lazily only for tasks that actually use tags.
 	 */
-	struct bpf_cpumask __kptr *cpumask;
-	struct bpf_cpumask __kptr *l2_cpumask;
-	struct bpf_cpumask __kptr *l3_cpumask;
 	struct bpf_cpumask __kptr *tag_cpumask;
 
 	/*
@@ -413,12 +417,6 @@ struct task_ctx {
 	 */
 	u64 avg_nvcsw;
 	u64 last_sleep_at;
-
-	/*
-	 * Task's recently used CPU: used to determine whether we need to
-	 * refresh the task's cpumasks.
-	 */
-	s32 recent_used_cpu;
 
 	/*
 	 * Keep track of the last waker.
@@ -1004,78 +1002,6 @@ static void update_task_deadline(struct task_struct *p, struct task_ctx *tctx)
 		scale_by_task_normalized_weight_inverse(p, tctx->exec_runtime);
 }
 
-static void task_update_domain(struct task_struct *p, struct task_ctx *tctx,
-			       s32 cpu, const struct cpumask *cpumask)
-{
-	struct bpf_cpumask   *primary, *l2_domain, *l3_domain;
-	struct bpf_cpumask   *mask, *l2_mask, *l3_mask;
-	const struct cpumask *p_mask;
-	struct cpu_ctx	     *cctx;
-
-	/*
-	 * Refresh task's recently used CPU every time the task's domain
-	 * is updated.
-	 */
-	tctx->recent_used_cpu = cpu;
-
-	cctx		      = try_lookup_cpu_ctx(cpu);
-	if (!cctx)
-		return;
-
-	primary = primary_cpumask;
-	if (!primary)
-		return;
-
-	l2_domain = cctx->l2_cpumask;
-	l3_domain = cctx->l3_cpumask;
-
-	mask	  = tctx->cpumask;
-	if (!mask) {
-		scx_bpf_error("cpumask not initialized");
-		return;
-	}
-
-	l2_mask = tctx->l2_cpumask;
-	if (!l2_mask) {
-		scx_bpf_error("l2 cpumask not initialized");
-		return;
-	}
-
-	l3_mask = tctx->l3_cpumask;
-	if (!l3_mask) {
-		scx_bpf_error("l3 cpumask not initialized");
-		return;
-	}
-
-	/*
-	 * Determine the task's scheduling domain.
-	 * idle CPU, re-try again with the primary scheduling domain.
-	 */
-	if (primary_all) {
-		p_mask = cpumask;
-	} else {
-		if (!bpf_cpumask_and(mask, cpumask, cast_mask(primary)))
-			bpf_cpumask_copy(mask, cpumask);
-		p_mask = cast_mask(mask);
-	}
-
-	/*
-	 * Determine the L2 cache domain as the intersection of the task's
-	 * primary cpumask and the L2 cache domain mask of the previously used
-	 * CPU.
-	 */
-	if (l2_domain)
-		bpf_cpumask_and(l2_mask, p_mask, cast_mask(l2_domain));
-
-	/*
-	 * Determine the L3 cache domain as the intersection of the task's
-	 * primary cpumask and the L3 cache domain mask of the previously used
-	 * CPU.
-	 */
-	if (l3_domain)
-		bpf_cpumask_and(l3_mask, p_mask, cast_mask(l3_domain));
-}
-
 /*
  * Return true if all the CPUs in the LLC of @cpu are busy, false
  * otherwise.
@@ -1271,8 +1197,11 @@ static bool compute_dense_mask(const struct task_struct *p,
  * to the custom idle selection policy.
  */
 static s32 pick_idle_cpu_builtin(struct task_struct *p, s32 prev_cpu,
-				 u64 wake_flags, bool *is_idle)
+				 u64 wake_flags, bool *is_idle,
+				 const struct cpumask *allowed)
 {
+	struct cpu_ctx	     *cctx;
+	struct bpf_cpumask   *domain_mask;
 	const struct cpumask *primary;
 	s32		      cpu;
 
@@ -1283,20 +1212,26 @@ static s32 pick_idle_cpu_builtin(struct task_struct *p, s32 prev_cpu,
 	if (!primary)
 		return -EINVAL;
 
+	cctx = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
+	domain_mask = cctx ? cctx->domain_mask : NULL;
+
 	if (no_wake_sync)
 		wake_flags &= ~SCX_WAKE_SYNC;
 
-	cpu = primary_all ? -ENOENT :
-			    scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
-						   primary, 0);
-	if (cpu < 0) {
+	if (!primary_all && domain_mask) {
+		bpf_cpumask_and(domain_mask, primary, allowed);
 		cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
-					     p->cpus_ptr, 0);
-		if (cpu < 0)
-			return prev_cpu;
+					     cast_mask(domain_mask), 0);
+		if (cpu >= 0) {
+			*is_idle = true;
+			return cpu;
+		}
 	}
-	*is_idle = true;
 
+	cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags, allowed, 0);
+	if (cpu < 0)
+		return -ENOENT;
+	*is_idle = true;
 	return cpu;
 }
 
@@ -1307,7 +1242,7 @@ static bool is_cpu_busy(s32 cpu);
 static bool atomic_dense_mask(const struct task_struct *p,
 			      struct bpf_cpumask *mask)
 {
-	struct bpf_cpumask *scratch, *smt;
+	struct bpf_cpumask *tmp, *smt;
 	struct cpu_ctx *cctx, *cur;
 	u32	       *leader;
 	u64		magic;
@@ -1336,11 +1271,11 @@ static bool atomic_dense_mask(const struct task_struct *p,
 	 * Atomic co-location wants the whole core.
 	 */
 	cur = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
-	scratch = cur ? cur->tag_scratch : NULL;
-	if (likely(scratch)) {
-		bpf_cpumask_copy(scratch, cast_mask(smt));
-		bpf_cpumask_set_cpu(*leader, scratch);
-		bpf_cpumask_and(mask, cast_mask(mask), cast_mask(scratch));
+	tmp = cur ? cur->domain_mask : NULL;
+	if (likely(tmp)) {
+		bpf_cpumask_copy(tmp, cast_mask(smt));
+		bpf_cpumask_set_cpu(*leader, tmp);
+		bpf_cpumask_and(mask, cast_mask(mask), cast_mask(tmp));
 	} else {
 		bpf_cpumask_and(mask, cast_mask(mask), cast_mask(smt));
 	}
@@ -1355,13 +1290,12 @@ static bool atomic_dense_mask(const struct task_struct *p,
 static bool memory_dense_mask(const struct task_struct *p,
 			      struct bpf_cpumask *mask)
 {
-	const struct cpumask *range;
-	struct bpf_cpumask *scratch, *smt, *l3;
+	const struct cpumask *range, *online;
+	struct bpf_cpumask *tmp, *smt, *l3;
 	struct cpu_ctx *cctx, *cur;
 	struct memory_key key;
 	u32 *leader;
 	u8 state;
-	s32 cpu, i;
 
 	if (!memory_key_from_hint(p, &key))
 		return false;
@@ -1382,7 +1316,7 @@ static bool memory_dense_mask(const struct task_struct *p,
 	 * All core masks below add the leader explicitly.
 	 */
 	cur = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
-	scratch = cur ? cur->tag_scratch : NULL;
+	tmp = cur ? cur->domain_mask : NULL;
 
 	state = get_memory_dense_state(p);
 
@@ -1390,11 +1324,11 @@ static bool memory_dense_mask(const struct task_struct *p,
 		if (!smt)
 			return false;
 
-		if (likely(scratch)) {
-			bpf_cpumask_copy(scratch, cast_mask(smt));
-			bpf_cpumask_set_cpu(*leader, scratch);
+		if (likely(tmp)) {
+			bpf_cpumask_copy(tmp, cast_mask(smt));
+			bpf_cpumask_set_cpu(*leader, tmp);
 			bpf_cpumask_and(mask, cast_mask(mask),
-					cast_mask(scratch));
+					cast_mask(tmp));
 		} else {
 			bpf_cpumask_and(mask, cast_mask(mask), cast_mask(smt));
 		}
@@ -1415,18 +1349,22 @@ static bool memory_dense_mask(const struct task_struct *p,
 		return true;
 
 	/*
-	 * Subtract the whole leader core from the LLC mask using the
-	 * per-CPU scratch.  The core mask is tiny, so iterate its set bits.
+	 * Subtract the whole leader core from the LLC mask:
+	 * mask &= ~(smt ∪ {leader}).  XOR the core mask with the online
+	 * mask to obtain its complement, then AND it in.
 	 */
-	if (likely(scratch)) {
-		bpf_cpumask_copy(scratch, cast_mask(smt));
-		bpf_cpumask_set_cpu(*leader, scratch);
-		bpf_for(i, 0, NR_CPUS) {
-			cpu = bpf_cpumask_first(cast_mask(scratch));
-			if (cpu >= nr_cpu_ids)
-				break;
-			bpf_cpumask_clear_cpu(cpu, mask);
-			bpf_cpumask_clear_cpu(cpu, scratch);
+	if (likely(tmp)) {
+		bpf_cpumask_copy(tmp, cast_mask(smt));
+		bpf_cpumask_set_cpu(*leader, tmp);
+
+		online = scx_bpf_get_online_cpumask();
+		if (online) {
+			if (!bpf_cpumask_empty(online)) {
+				bpf_cpumask_xor(tmp, cast_mask(tmp), online);
+				bpf_cpumask_and(mask, cast_mask(mask),
+						cast_mask(tmp));
+			}
+			scx_bpf_put_cpumask(online);
 		}
 	}
 
@@ -1452,12 +1390,19 @@ static inline bool has_tag_preference(const struct task_struct *p)
  * Returns true if at least one tag applied a constraint; false if there is
  * no tag constraint, the intersection is empty, or the mask is missing.
  */
-static bool build_tag_mask(const struct task_struct *p, struct task_ctx *tctx)
+static __attribute__((noinline)) bool
+build_tag_mask(const struct task_struct *p, struct task_ctx *tctx)
 {
 	struct bpf_cpumask *mask = tctx->tag_cpumask;
 	bool had = tctx->has_tag_mask;
 	bool now = false;
 	bool applied = false;
+
+	if (!mask) {
+		if (calloc_cpumask(&tctx->tag_cpumask))
+			return false;
+		mask = tctx->tag_cpumask;
+	}
 
 	if (mask) {
 		bpf_cpumask_copy(mask, p->cpus_ptr);
@@ -1497,79 +1442,88 @@ static void clear_tag_mask(struct task_ctx *tctx)
 }
 
 /*
- * Pick a CPU from the composed tag mask.  Prefer idle, then not-busy,
- * then any anchor in the mask.  *is_idle is true only for the first case.
+ * Return the tag-constrained allowed mask for @p, or NULL if the task has
+ * no tag constraint.  Callers fall back to p->cpus_ptr; untagged tasks
+ * never allocate a cpumask.
  */
-static s32 pick_from_tag_mask(struct task_ctx *tctx, s32 prev_cpu,
-			      bool *is_idle)
+static __attribute__((noinline)) const struct cpumask *
+tag_allowed_mask(struct task_struct *p, struct task_ctx *tctx)
 {
-	struct bpf_cpumask *mask = tctx->tag_cpumask;
-	struct bpf_cpumask *scratch;
-	struct cpu_ctx	   *cctx;
-	const struct cpumask *cmask;
-	int node;
-	s32 cpu, i;
-
-	*is_idle = false;
-
-	if (!mask || bpf_cpumask_empty(cast_mask(mask)))
-		return -1;
-
-	cmask = cast_mask(mask);
-
-	/* Prefer an idle CPU in the mask. */
-	node = __COMPAT_scx_bpf_cpu_node(prev_cpu);
-	cpu  = pick_idle_cpu_node(cmask, node, 0);
-	if (cpu >= 0) {
-		*is_idle = true;
-		return cpu;
+	if (!has_tag_preference(p)) {
+		clear_tag_mask(tctx);
+		return NULL;
 	}
+	if (!build_tag_mask(p, tctx))
+		return NULL;
+	return cast_mask(tctx->tag_cpumask);
+}
 
-	/* No idle CPU: walk the set bits of the mask. */
-	cctx = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
-	scratch = cctx ? cctx->tag_scratch : NULL;
-	if (likely(scratch)) {
-		bpf_cpumask_copy(scratch, cmask);
-		bpf_for(i, 0, NR_CPUS) {
-			cpu = bpf_cpumask_first(cast_mask(scratch));
-			if (cpu >= nr_cpu_ids)
-				break;
-			if (!is_cpu_busy(cpu))
-				return cpu;
-			bpf_cpumask_clear_cpu(cpu, scratch);
-		}
-	}
+static u64 cpu_load(s32 cpu)
+{
+	const struct cpu_ctx *cctx = try_lookup_cpu_ctx(cpu);
 
-	/*
-	 * All candidates are busy: return a stable anchor so enqueue can
-	 * still use the target CPU / node.
-	 */
-	if (bpf_cpumask_test_cpu(prev_cpu, cmask))
-		return prev_cpu;
+	if (!cctx)
+		return ~(u64)0;
 
-	cpu = bpf_cpumask_any_distribute(cmask);
-	if (cpu >= 0 && cpu < nr_cpu_ids)
-		return cpu;
+	return cctx->perf_lvl +
+	       nr_tasks_waiting(cpu) * SCX_CPUPERF_ONE;
+}
 
-	return -1;
+static bool valid_cpu(s32 cpu)
+{
+	return cpu >= 0 && cpu < (s32)nr_cpu_ids;
 }
 
 /*
- * Return the tag-preferred CPU for @p, or -1 if no tag provides one.
- * The returned CPU may be busy; *is_idle reports whether it was idle.
+ * Pick an anchor CPU for the enqueue fallback.  prev_cpu is used when it is
+ * allowed; otherwise sample two CPUs and prefer a candidate in prev_cpu's
+ * node, then the lower load (power-of-two choices).
  */
-static s32 pick_preferred_cpu(struct task_struct *p, struct task_ctx *tctx,
-			      s32 prev_cpu, bool *is_idle)
+static s32 pick_anchor_cpu(const struct cpumask *allowed, s32 prev_cpu)
 {
-	*is_idle = false;
+	struct cpu_ctx *cctx = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
+	struct bpf_cpumask *mask = cctx ? cctx->domain_mask : NULL;
+	s32 a = -1, b = -1, prev_node;
+	bool a_local, b_local;
+	u64 la, lb;
 
-	if (unlikely(!has_tag_preference(p)))
-		return -1;
+	if (bpf_cpumask_test_cpu(prev_cpu, allowed))
+		return prev_cpu;
+	if (!mask || bpf_cpumask_empty(allowed))
+		return prev_cpu;
 
-	if (!build_tag_mask(p, tctx))
-		return -1;
+	bpf_cpumask_copy(mask, allowed);
+	a = bpf_cpumask_any_distribute(cast_mask(mask));
+	if (!valid_cpu(a))
+		return prev_cpu;
 
-	return pick_from_tag_mask(tctx, prev_cpu, is_idle);
+	bpf_cpumask_clear_cpu(a, mask);
+	b = bpf_cpumask_any_distribute(cast_mask(mask));
+	if (!valid_cpu(b))
+		return a;
+
+	prev_node = __COMPAT_scx_bpf_cpu_node(prev_cpu);
+	a_local = (__COMPAT_scx_bpf_cpu_node(a) == prev_node);
+	b_local = (__COMPAT_scx_bpf_cpu_node(b) == prev_node);
+
+	/*
+	 * Prefer the previous node first; only when neither candidate is
+	 * local, compare the loads.
+	 */
+	if (a_local != b_local)
+		return a_local ? a : b;
+
+	la = cpu_load(a);
+	lb = cpu_load(b);
+	return la <= lb ? a : b;
+}
+
+static const struct cpumask *mask_and(struct bpf_cpumask *dst,
+                                      const struct cpumask *a,
+                                      const struct cpumask *b)
+{
+	bpf_cpumask_and(dst, a, b);
+	return cast_mask(dst);
 }
 
 /*
@@ -1581,25 +1535,32 @@ static s32 pick_preferred_cpu(struct task_struct *p, struct task_ctx *tctx,
  * to handle these mistakes in favor of a more efficient response and a reduced
  * scheduling overhead.
  */
-static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
-			 s32 prev_cpu, u64 wake_flags, bool *is_idle)
+static s32 pick_idle_cpu(struct task_struct *p, s32 prev_cpu,
+			 u64 wake_flags, bool *is_idle,
+			 const struct cpumask *allowed)
 {
 	const struct task_struct *current = (void *)bpf_get_current_task_btf();
 	const struct cpumask	 *idle_smtmask, *idle_cpumask;
-	const struct cpumask	 *primary, *p_mask, *l2_mask, *l3_mask;
+	const struct cpumask	 *primary, *p_mask;
+	struct task_ctx		 *tctx;
+	struct cpu_ctx		 *cctx, *this_cctx;
+	struct bpf_cpumask	 *search_mask, *domain_mask;
+	struct bpf_cpumask	 *l2_mask, *l3_mask;
 	int			  node;
-	s32			  this_cpu = bpf_get_smp_processor_id(), cpu;
+	s32			  this_cpu = bpf_get_smp_processor_id(), cpu = -ENOENT;
 	bool			  is_prev_allowed, handoff;
 
 	primary = cast_mask(primary_cpumask);
 	if (!primary)
 		return -EINVAL;
 
-	if (has_tag_preference(p)) {
-		cpu = pick_preferred_cpu(p, tctx, prev_cpu, is_idle);
-		if (cpu >= 0)
-			return cpu;
-	}
+	tctx = try_lookup_task_ctx(p);
+
+	this_cctx   = try_lookup_cpu_ctx(this_cpu);
+	search_mask = this_cctx ? this_cctx->search_mask : NULL;
+	domain_mask = this_cctx ? this_cctx->domain_mask : NULL;
+	if (!search_mask || !domain_mask)
+		return -ENOENT;
 
 	/*
 	 * A handoff tag is a strict sync-wakeup signal.  Only consider it
@@ -1615,34 +1576,37 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	 * Use the built-in idle CPU selection policy, if enabled.
 	 */
 	if (!handoff) {
-		cpu = pick_idle_cpu_builtin(p, prev_cpu, wake_flags, is_idle);
+		cpu = pick_idle_cpu_builtin(p, prev_cpu, wake_flags, is_idle,
+					    allowed);
 		if (cpu >= 0)
 			return cpu;
 	}
 
 	/*
-	 * Use the custom idle CPU selection policy if the built-in policy
-	 * is disabled.
+	 * The built-in policy is disabled or could not pick a CPU.  Use the
+	 * custom policy, starting from the task's primary scheduling domain.
 	 */
-	tctx = try_lookup_task_ctx(p);
-	if (!tctx)
-		return -ENOENT;
-
-	/*
-	 * Get the task's primary scheduling domain.
-	 */
-	p_mask = primary_all ? p->cpus_ptr : cast_mask(tctx->cpumask);
+	if (primary_all) {
+		p_mask = allowed;
+	} else {
+		if (!bpf_cpumask_and(search_mask, allowed, primary))
+			bpf_cpumask_copy(search_mask, allowed);
+		p_mask = cast_mask(search_mask);
+	}
 
 	/*
 	 * Decide whether the task can continue running on the same CPU:
 	 *  - if the CPU is outside the primary domain, force a migration;
 	 *  - otherwise, allow it if the CPU is within the primary domain
 	 *    or if CPU stickiness is enabled.
+	 *
+	 * The tag mask is a hard constraint, so prev_cpu must always be in
+	 * allowed as well.
 	 */
-	is_prev_allowed =
-		(primary_all || sticky_cpu) ?
-			true :
-			p_mask && bpf_cpumask_test_cpu(prev_cpu, p_mask);
+	is_prev_allowed = p_mask &&
+			  bpf_cpumask_test_cpu(prev_cpu, p_mask);
+	if (!is_prev_allowed && sticky_cpu)
+		is_prev_allowed = bpf_cpumask_test_cpu(prev_cpu, allowed);
 
 	/*
 	 * Acquire the CPU masks to determine the idle CPUs in the system.
@@ -1693,7 +1657,8 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		 * that the two tasks are probably part of the same
 		 * pipeline).
 		 */
-		if ((share_llc || current->pid == tctx->waker_pid) && p_mask &&
+		if ((share_llc ||
+		     (tctx && current->pid == tctx->waker_pid)) && p_mask &&
 		    bpf_cpumask_test_cpu(this_cpu, p_mask) &&
 		    !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | this_cpu) &&
 		    !scx_bpf_dsq_nr_queued(cpu_to_dsq(this_cpu)) &&
@@ -1704,16 +1669,9 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		}
 	}
 
-	/*
-	 * Refresh task domain based on the previously used cpu. If we keep
-	 * selecting the same CPU, the task's domain doesn't need to be
-	 * updated and we can save some cpumask ops.
-	 */
-	if (tctx->recent_used_cpu != prev_cpu)
-		task_update_domain(p, tctx, prev_cpu, p->cpus_ptr);
-
-	l2_mask = cast_mask(tctx->l2_cpumask);
-	l3_mask = cast_mask(tctx->l3_cpumask);
+	cctx = try_lookup_cpu_ctx(prev_cpu);
+	l2_mask = cctx ? cctx->l2_cpumask : NULL;
+	l3_mask = cctx ? cctx->l3_cpumask : NULL;
 
 	/*
 	 * Find the best idle CPU, prioritizing full idle cores in SMT systems.
@@ -1735,9 +1693,10 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		 * Search for any full-idle CPU in the primary domain that
 		 * shares the same L2 cache.
 		 */
-		if (l2_mask) {
+		if (l2_mask && p_mask) {
 			cpu = pick_idle_cpu_node(
-				l2_mask, node,
+				mask_and(domain_mask, p_mask, cast_mask(l2_mask)),
+				node,
 				SCX_PICK_IDLE_CORE |
 					__COMPAT_SCX_PICK_IDLE_IN_NODE);
 			if (cpu >= 0) {
@@ -1750,9 +1709,10 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		 * Search for any full-idle CPU in the primary domain that
 		 * shares the same L3 cache.
 		 */
-		if (l3_mask) {
+		if (l3_mask && p_mask) {
 			cpu = pick_idle_cpu_node(
-				l3_mask, node,
+				mask_and(domain_mask, p_mask, cast_mask(l3_mask)),
+				node,
 				SCX_PICK_IDLE_CORE |
 					__COMPAT_SCX_PICK_IDLE_IN_NODE);
 			if (cpu >= 0) {
@@ -1783,8 +1743,8 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 		/*
 		 * Search for any full-idle CPU usable by the task.
 		 */
-		if (p_mask != p->cpus_ptr) {
-			cpu = pick_idle_cpu_node(p->cpus_ptr, node,
+		if (p_mask != allowed) {
+			cpu = pick_idle_cpu_node(allowed, node,
 						 SCX_PICK_IDLE_CORE);
 			if (cpu >= 0) {
 				*is_idle = true;
@@ -1807,9 +1767,10 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	 * Search for any idle CPU in the primary domain that shares the same
 	 * L2 cache.
 	 */
-	if (l2_mask && !node_rebalance(node)) {
-		cpu = pick_idle_cpu_node(l2_mask, node,
-					 __COMPAT_SCX_PICK_IDLE_IN_NODE);
+	if (l2_mask && p_mask && !node_rebalance(node)) {
+		cpu = pick_idle_cpu_node(
+			mask_and(domain_mask, p_mask, cast_mask(l2_mask)),
+			node, __COMPAT_SCX_PICK_IDLE_IN_NODE);
 		if (cpu >= 0) {
 			*is_idle = true;
 			goto out_put_cpumask;
@@ -1820,9 +1781,10 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	 * Search for any idle CPU in the primary domain that shares the same
 	 * L3 cache.
 	 */
-	if (l3_mask && !node_rebalance(node)) {
-		cpu = pick_idle_cpu_node(l3_mask, node,
-					 __COMPAT_SCX_PICK_IDLE_IN_NODE);
+	if (l3_mask && p_mask && !node_rebalance(node)) {
+		cpu = pick_idle_cpu_node(
+			mask_and(domain_mask, p_mask, cast_mask(l3_mask)),
+			node, __COMPAT_SCX_PICK_IDLE_IN_NODE);
 		if (cpu >= 0) {
 			*is_idle = true;
 			goto out_put_cpumask;
@@ -1843,8 +1805,8 @@ static s32 pick_idle_cpu(struct task_struct *p, struct task_ctx *tctx,
 	/*
 	 * Search for any idle CPU usable by the task.
 	 */
-	if (p_mask != p->cpus_ptr) {
-		cpu = pick_idle_cpu_node(p->cpus_ptr, node, 0);
+	if (p_mask != allowed) {
+		cpu = pick_idle_cpu_node(allowed, node, 0);
 		if (cpu >= 0) {
 			*is_idle = true;
 			goto out_put_cpumask;
@@ -1856,11 +1818,16 @@ out_put_cpumask:
 	scx_bpf_put_cpumask(idle_smtmask);
 
 	/*
-	 * If we couldn't find any CPU, or in case of error, return the
-	 * previously used CPU.
+	 * If we couldn't find any idle CPU, return an allowed anchor.  Do
+	 * not silently fall back to prev_cpu when it is outside the tag
+	 * mask.
 	 */
-	if (cpu < 0)
-		cpu = prev_cpu;
+	if (cpu < 0) {
+		if (bpf_cpumask_test_cpu(prev_cpu, allowed))
+			cpu = prev_cpu;
+		else
+			cpu = pick_anchor_cpu(allowed, prev_cpu);
+	}
 
 	return cpu;
 }
@@ -1889,6 +1856,7 @@ s32 BPF_STRUCT_OPS(labeled_select_cpu, struct task_struct *p, s32 prev_cpu,
 		   u64 wake_flags)
 {
 	struct task_ctx *tctx;
+	const struct cpumask *allowed;
 	bool		 is_idle = false;
 	s32		 cpu;
 
@@ -1899,7 +1867,11 @@ s32 BPF_STRUCT_OPS(labeled_select_cpu, struct task_struct *p, s32 prev_cpu,
 	if (!tctx)
 		return -ENOENT;
 
-	cpu = pick_idle_cpu(p, tctx, prev_cpu, wake_flags, &is_idle);
+	allowed = tag_allowed_mask(p, tctx);
+	if (!allowed)
+		allowed = p->cpus_ptr;
+
+	cpu = pick_idle_cpu(p, prev_cpu, wake_flags, &is_idle, allowed);
 	if (is_idle && can_direct_dispatch(cpu)) {
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice(p, cpu), 0);
 		__sync_fetch_and_add(&nr_direct_dispatches, 1);
@@ -1913,10 +1885,11 @@ s32 BPF_STRUCT_OPS(labeled_select_cpu, struct task_struct *p, s32 prev_cpu,
  *
  * Return true if a CPU has been kicked, false otherwise.
  */
-static bool kick_idle_cpu(const struct task_ctx *tctx, s32 target_cpu,
+static bool kick_idle_cpu(const struct cpumask *allowed, s32 target_cpu,
 			  bool idle_smt)
 {
-	const struct cpumask *mask;
+	struct cpu_ctx	     *cctx, *this_cctx;
+	struct bpf_cpumask   *mask, *l2_mask, *l3_mask;
 	u64		      flags = idle_smt ? SCX_PICK_IDLE_CORE : 0;
 	s32		      cpu;
 	int		      node  = __COMPAT_scx_bpf_cpu_node(target_cpu);
@@ -1933,7 +1906,8 @@ static bool kick_idle_cpu(const struct task_ctx *tctx, s32 target_cpu,
 	/*
 	 * Try to reuse the same CPU if idle.
 	 */
-	if (!idle_smt || is_fully_idle(target_cpu)) {
+	if (bpf_cpumask_test_cpu(target_cpu, allowed) &&
+	    (!idle_smt || is_fully_idle(target_cpu))) {
 		if (scx_bpf_test_and_clear_cpu_idle(target_cpu)) {
 			scx_bpf_kick_cpu(target_cpu, SCX_KICK_IDLE);
 			return true;
@@ -1943,20 +1917,34 @@ static bool kick_idle_cpu(const struct task_ctx *tctx, s32 target_cpu,
 	/*
 	 * Look for any idle CPU usable by the task that can immediately
 	 * execute the task, prioritizing SMT isolation and cache locality.
+	 * Topology comes from the target CPU; only the allowed constraint
+	 * is per-task.
 	 */
-	mask = cast_mask(tctx->l2_cpumask);
-	if (mask) {
+	cctx = try_lookup_cpu_ctx(target_cpu);
+	this_cctx = try_lookup_cpu_ctx(bpf_get_smp_processor_id());
+	mask = this_cctx ? this_cctx->domain_mask : NULL;
+	if (!cctx || !mask)
+		return false;
+
+	l2_mask = cctx->l2_cpumask;
+	l3_mask = cctx->l3_cpumask;
+
+	if (l2_mask) {
+		bpf_cpumask_and(mask, allowed, cast_mask(l2_mask));
 		cpu = pick_idle_cpu_node(
-			mask, node, flags | __COMPAT_SCX_PICK_IDLE_IN_NODE);
+			cast_mask(mask), node,
+			flags | __COMPAT_SCX_PICK_IDLE_IN_NODE);
 		if (cpu >= 0) {
 			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 			return true;
 		}
 	}
-	mask = cast_mask(tctx->l3_cpumask);
-	if (mask) {
+
+	if (l3_mask) {
+		bpf_cpumask_and(mask, allowed, cast_mask(l3_mask));
 		cpu = pick_idle_cpu_node(
-			mask, node, flags | __COMPAT_SCX_PICK_IDLE_IN_NODE);
+			cast_mask(mask), node,
+			flags | __COMPAT_SCX_PICK_IDLE_IN_NODE);
 		if (cpu >= 0) {
 			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 			return true;
@@ -2021,8 +2009,9 @@ static bool is_cpu_busy(s32 cpu)
  *
  * Return true if the task is dispatched, false otherwise.
  */
-static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
-				s32 prev_cpu, u64 enq_flags)
+static bool try_direct_dispatch(struct task_struct *p, s32 prev_cpu,
+				u64 enq_flags,
+				const struct cpumask *allowed)
 {
 	bool is_idle = false, dispatched = false;
 	s32  cpu = prev_cpu;
@@ -2074,17 +2063,10 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 		return false;
 
 	/*
-	 * Tagged tasks with a placement choice go through the unified
-	 * preferred-CPU decision in ops.enqueue().  Per-CPU /
-	 * migration-disabled tasks are excluded by has_tag_preference().
-	 */
-	if (has_tag_preference(p))
-		return false;
-
-	/*
 	 * If the CPU is not busy dispatch tasks in a round-robin fashion.
 	 */
-	if (direct_dispatch && !is_cpu_busy(cpu)) {
+	if (direct_dispatch && !is_cpu_busy(cpu) &&
+	    bpf_cpumask_test_cpu(cpu, allowed)) {
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu,
 				   task_slice(p, cpu), enq_flags);
 		__sync_fetch_and_add(&nr_direct_dispatches, 1);
@@ -2118,7 +2100,7 @@ static bool try_direct_dispatch(struct task_struct *p, struct task_ctx *tctx,
 	/*
 	 * Try to pick an idle CPU close to the one the task is using.
 	 */
-	cpu = pick_idle_cpu(p, tctx, prev_cpu, 0, &is_idle);
+	cpu = pick_idle_cpu(p, prev_cpu, 0, &is_idle, allowed);
 	if (!is_idle)
 		return false;
 
@@ -2143,8 +2125,12 @@ out_kick:
 /*
  * Return true if the @p can be enqueued to the @cpu DSQ, false otherwise.
  */
-static bool can_enqueue_to_cpu(const struct task_struct *p, s32 cpu)
+static bool can_enqueue_to_cpu(const struct task_struct *p, s32 cpu,
+			       const struct cpumask *allowed)
 {
+	if (allowed && !bpf_cpumask_test_cpu(cpu, allowed))
+		return false;
+
 	if (local_pcpu && is_pcpu_task(p))
 		return true;
 
@@ -2157,7 +2143,7 @@ static bool can_enqueue_to_cpu(const struct task_struct *p, s32 cpu)
  */
 void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 {
-	const struct cpumask *idle_cpumask;
+	const struct cpumask *allowed, *idle_cpumask;
 	struct task_ctx	     *tctx;
 	s32		      prev_cpu = scx_bpf_task_cpu(p);
 
@@ -2176,39 +2162,32 @@ void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 	if (!(enq_flags & SCX_ENQ_REENQ))
 		update_task_deadline(p, tctx);
 
+	allowed = tag_allowed_mask(p, tctx);
+	if (!allowed)
+		allowed = p->cpus_ptr;
+
 	/*
 	 * Try to dispatch the task directly, if possible.
 	 */
-	if (try_direct_dispatch(p, tctx, prev_cpu, enq_flags))
+	if (try_direct_dispatch(p, prev_cpu, enq_flags, allowed))
 		return;
 
 	/*
-	 * Resolve the tag-preferred CPU, then apply the same cpu/node policy
-	 * to every task: direct dispatch if idle, per-CPU DSQ if not
-	 * saturated, per-node DSQ otherwise.
+	 * enqueue() is the fallback behind select_cpu()/try_direct_dispatch().
+	 * Keep prev_cpu when it is allowed; otherwise pick a two-choice
+	 * anchor inside the allowed mask.  The anchor only selects the
+	 * per-CPU/node DSQ, not the final CPU.
 	 */
-	bool is_idle	 = false;
-	s32  target_cpu	 = prev_cpu;
-	int  target_node;
+	s32 target_cpu = prev_cpu;
+	int target_node;
 
-	if (has_tag_preference(p)) {
-		s32 preferred = pick_preferred_cpu(p, tctx, prev_cpu, &is_idle);
+	if (!bpf_cpumask_test_cpu(target_cpu, allowed))
+		target_cpu = pick_anchor_cpu(allowed, prev_cpu);
 
-		if (preferred >= 0)
-			target_cpu = preferred;
-	} else {
-		clear_tag_mask(tctx);
-	}
 	target_node = __COMPAT_scx_bpf_cpu_node(target_cpu);
 
-	if (is_idle && can_direct_dispatch(target_cpu)) {
-		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | target_cpu,
-				   task_slice(p, target_cpu), enq_flags);
-		__sync_fetch_and_add(&nr_direct_dispatches, 1);
-		return;
-	}
-
-	if (!scx_bpf_task_running(p) && can_enqueue_to_cpu(p, target_cpu)) {
+	if (!scx_bpf_task_running(p) &&
+	    can_enqueue_to_cpu(p, target_cpu, allowed)) {
 		scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(target_cpu),
 					 task_slice(p, target_cpu),
 					 p->scx.dsq_vtime, enq_flags);
@@ -2219,7 +2198,7 @@ void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 
 	/*
 	 * No usable per-CPU target: fall back to the per-node DSQ near the
-	 * target CPU.
+	 * anchor CPU.
 	 */
 	scx_bpf_dsq_insert_vtime(p, node_to_dsq(target_node),
 				 task_slice(p, target_cpu),
@@ -2227,20 +2206,13 @@ void BPF_STRUCT_OPS(labeled_enqueue, struct task_struct *p, u64 enq_flags)
 	__sync_fetch_and_add(&nr_shared_dispatches, 1);
 
 	/*
-	 * Refresh the task domain around the target CPU, so the proactive
-	 * wakeup below stays in the same node/LLC as the placement target.
-	 */
-	if (tctx->recent_used_cpu != target_cpu)
-		task_update_domain(p, tctx, target_cpu, p->cpus_ptr);
-
-	/*
 	 * If there are idle CPUs in the target node, proactively wake one
 	 * so it can immediately execute the task if the target CPU is busy.
 	 */
 	idle_cpumask = get_idle_cpumask_node(target_node);
 	if (!bpf_cpumask_empty(idle_cpumask))
-		if (!kick_idle_cpu(tctx, target_cpu, true))
-			kick_idle_cpu(tctx, target_cpu, false);
+		if (!kick_idle_cpu(allowed, target_cpu, true))
+			kick_idle_cpu(allowed, target_cpu, false);
 	scx_bpf_put_cpumask(idle_cpumask);
 }
 
@@ -2743,14 +2715,19 @@ void BPF_STRUCT_OPS(labeled_quiescent, struct task_struct *p, u64 deq_flags)
 void BPF_STRUCT_OPS(labeled_set_cpumask, struct task_struct *p,
 		    const struct cpumask *cpumask)
 {
-	s32		 cpu = bpf_get_smp_processor_id();
 	struct task_ctx *tctx;
+
+	(void)cpumask;
 
 	tctx = try_lookup_task_ctx(p);
 	if (!tctx)
 		return;
 
-	task_update_domain(p, tctx, cpu, cpumask);
+	/*
+	 * Affinity changed; drop the cached allowed mask.  It will be
+	 * rebuilt from p->cpus_ptr on the next placement decision.
+	 */
+	clear_tag_mask(tctx);
 }
 
 void BPF_STRUCT_OPS(labeled_enable, struct task_struct *p)
@@ -2787,9 +2764,7 @@ static int init_cpumask(struct bpf_cpumask **cpumask)
 s32 BPF_STRUCT_OPS(labeled_init_task, struct task_struct *p,
 		   struct scx_init_task_args *args)
 {
-	s32		 cpu = bpf_get_smp_processor_id();
 	struct task_ctx *tctx;
-	int		 err;
 
 	p->scx.dsq_vtime = vtime_now;
 	tctx		 = bpf_task_storage_get(&task_ctx_stor, p, 0,
@@ -2798,32 +2773,9 @@ s32 BPF_STRUCT_OPS(labeled_init_task, struct task_struct *p,
 		return -ENOMEM;
 
 	/*
-	 * Create task's primary cpumask.
+	 * The allowed mask is allocated lazily by build_tag_mask() when the
+	 * task actually starts using a tag.
 	 */
-	err = init_cpumask(&tctx->cpumask);
-	if (err)
-		return err;
-	/*
-	 * Create task's L2 cache cpumask.
-	 */
-	err = init_cpumask(&tctx->l2_cpumask);
-	if (err)
-		return err;
-	/*
-	 * Create task's L3 cache cpumask.
-	 */
-	err = init_cpumask(&tctx->l3_cpumask);
-	if (err)
-		return err;
-	/*
-	 * Create task's composed tag mask.
-	 */
-	err = init_cpumask(&tctx->tag_cpumask);
-	if (err)
-		return err;
-
-	task_update_domain(p, tctx, cpu, p->cpus_ptr);
-
 	return 0;
 }
 
@@ -3199,9 +3151,15 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(labeled_init)
 			scx_bpf_error("failed to lookup cpu_ctx %d", cpu);
 			return -ENOENT;
 		}
-		err = init_cpumask(&cctx->tag_scratch);
+		err = init_cpumask(&cctx->search_mask);
 		if (err) {
-			scx_bpf_error("failed to init tag scratch on CPU %d: %d",
+			scx_bpf_error("failed to init search mask on CPU %d: %d",
+				      cpu, err);
+			return err;
+		}
+		err = init_cpumask(&cctx->domain_mask);
+		if (err) {
+			scx_bpf_error("failed to init domain mask on CPU %d: %d",
 				      cpu, err);
 			return err;
 		}
